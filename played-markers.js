@@ -1,0 +1,321 @@
+// @ts-check
+// NAME: Played markers
+// DESCRIPTION: Marks tracks in Spotify tracklists that you have scrobbled on Last.fm.
+// No dependencies, no build step. See README.md.
+
+// ---------------------------------------------------------------------------
+// Pure logic (exported for node --test)
+// ---------------------------------------------------------------------------
+
+/** Ported from spotify-playlist-builder/lib/norm.js, plus the remaster/mix suffixes from mental-jukebox/checks.py. */
+function cleanString(str, { artist = false } = {}) {
+  if (!str) return '';
+  let s = String(str)
+    .normalize('NFD').replace(/[̀-ͯ]/g, '')
+    .toLowerCase()
+    .replace(/[‘’ʼ`]/g, "'")
+    .replace(/\s*&\s*/g, ' and ')
+    .replace(/\s*\+\s*/g, ' and ');
+  if (artist) {
+    // first artist only: "A feat. B", "A; B", "A / B"
+    s = s.split(/\s*;\s*|\s+\/\s+|\s+(?:feat\.?|ft\.?|featuring)\s+/)[0];
+    s = s.replace(/^the\s+/, '');
+  } else {
+    const stripped = s
+      .replace(/\s*\(.*?\)/g, '')
+      .replace(/\s*\[.*?\]/g, '')
+      .replace(/\s+[-–—]\s+(?:.*remaster(?:ed)?.*|\d{4}\s+(?:re)?mix.*|live\b.*|mono\b.*|stereo\b.*|single\s+version.*|album\s+version.*|radio\s+edit.*|bonus\s+track.*|deluxe.*|anniversary.*)$/, '')
+      .replace(/\s+(?:feat\.?|ft\.?|featuring)\s+.*$/, '');
+    s = stripped.trim() ? stripped : s; // "(Untitled)" etc: keep the original
+  }
+  return s.replace(/[^\w\s]/g, ' ').replace(/_/g, ' ').replace(/\s+/g, ' ').trim();
+}
+
+function normKey(artist, title) {
+  return `${cleanString(artist, { artist: true })}|${cleanString(title)}`;
+}
+
+/** Looser key: drops subtitles after " - " / ":" and every non-alphanumeric, so "Don't" == "Dont". Part numbers are kept. */
+function looseKey(artist, title) {
+  const t = cleanString(String(title || '').split(/\s+[-\u2013\u2014]\s+|:\s/)[0]).replace(/^the\s+/, '');
+  return '~' + cleanString(artist, { artist: true }).replace(/\s+/g, '') + '|' + t.replace(/\s+/g, '');
+}
+
+/** One raw Last.fm track -> {artist,title,ts}, or null for now-playing / undated entries. */
+function parseTrack(t) {
+  if (!t || (t['@attr'] && t['@attr'].nowplaying) || !t.date || !t.date.uts) return null;
+  const ts = Number(t.date.uts);
+  const artist = t.artist && (t.artist['#text'] || t.artist.name);
+  if (!ts || !artist || !t.name) return null;
+  return { artist, title: t.name, ts };
+}
+
+function bump(index, key, ts) {
+  const e = index.get(key);
+  if (e) { e.count++; if (ts > e.last) e.last = ts; } else index.set(key, { last: ts, count: 1 });
+}
+
+/** Merge a page of raw Last.fm tracks into index (Map). Returns {added, maxTs, dirty:Set<key>}. */
+function mergeTracks(index, rawTracks) {
+  let added = 0, maxTs = 0;
+  const dirty = new Set();
+  for (const raw of rawTracks) {
+    const p = parseTrack(raw);
+    if (!p) continue;
+    const k1 = normKey(p.artist, p.title), k2 = looseKey(p.artist, p.title);
+    bump(index, k1, p.ts); dirty.add(k1);
+    if (k2 !== k1) { bump(index, k2, p.ts); dirty.add(k2); }
+    added++;
+    if (p.ts > maxTs) maxTs = p.ts;
+  }
+  return { added, maxTs, dirty };
+}
+
+/** Strict key first, then the loose fallback. */
+function lookup(index, artist, title) {
+  return index.get(normKey(artist, title)) || index.get(looseKey(artist, title)) || null;
+}
+
+const MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+
+function daysAgo(last, nowSec) { return Math.max(0, Math.floor((nowSec - last) / 86400)); }
+
+function markerKind(entry, nowSec, days) {
+  if (!entry) return null;
+  return daysAgo(entry.last, nowSec) <= days ? 'recent' : 'old';
+}
+
+function formatTooltip(entry, nowSec) {
+  const d = new Date(entry.last * 1000), n = daysAgo(entry.last, nowSec);
+  const ago = n === 0 ? 'today' : n === 1 ? '1 day ago' : `${n} days ago`;
+  return `Last played ${d.getDate()} ${MONTHS[d.getMonth()]} ${d.getFullYear()} (${ago}) · ${entry.count} ${entry.count === 1 ? 'play' : 'plays'}`;
+}
+
+if (typeof module !== 'undefined') {
+  module.exports = { cleanString, normKey, looseKey, parseTrack, mergeTracks, lookup, markerKind, formatTooltip, daysAgo };
+}
+
+// ---------------------------------------------------------------------------
+// Spicetify extension
+// ---------------------------------------------------------------------------
+
+if (typeof window !== 'undefined') {
+(async function init() {
+  if (typeof Spicetify === 'undefined' || !Spicetify.Platform || !Spicetify?.LocalStorage || !Spicetify?.Menu || !Spicetify?.showNotification) {
+    return setTimeout(init, 300);
+  }
+  const LS = Spicetify.LocalStorage, PREFIX = 'played-markers:';
+  const cfg = {
+    get user() { return LS.get(PREFIX + 'user') || 'mkny13'; },
+    get key() { return LS.get(PREFIX + 'apikey') || ''; },
+    get days() { const n = parseInt(LS.get(PREFIX + 'days'), 10); return n > 0 ? n : 30; },
+    set(k, v) { LS.set(PREFIX + k, String(v)); },
+  };
+  const log = (...a) => console.log('[played-markers]', ...a);
+  const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+  // ----- IndexedDB: stores "idx" (key -> {last,count}) and "meta" ({maxTs, sync}) -----
+  const db = await new Promise((resolve, reject) => {
+    const r = indexedDB.open('played-markers', 1);
+    r.onupgradeneeded = () => { r.result.createObjectStore('idx'); r.result.createObjectStore('meta'); };
+    r.onsuccess = () => resolve(r.result);
+    r.onerror = () => reject(r.error);
+  });
+  const done = (tx) => new Promise((res, rej) => { tx.oncomplete = res; tx.onerror = tx.onabort = () => rej(tx.error); });
+  const req = (r) => new Promise((res, rej) => { r.onsuccess = () => res(r.result); r.onerror = () => rej(r.error); });
+
+  const index = new Map();
+  const meta = { maxTs: 0, user: cfg.user, sync: null }; // sync: {to,totalPages,done:[...]} while a full sync is in progress
+  {
+    const tx = db.transaction(['idx', 'meta'], 'readonly');
+    const [keys, vals, m] = await Promise.all([req(tx.objectStore('idx').getAllKeys()), req(tx.objectStore('idx').getAll()), req(tx.objectStore('meta').get('state'))]);
+    keys.forEach((k, i) => index.set(k, vals[i]));
+    if (m) Object.assign(meta, m);
+  }
+  async function flush(dirty) {
+    const snap = [...dirty].map((k) => [k, { ...index.get(k) }]);
+    const state = JSON.parse(JSON.stringify(meta)); // keys + progress commit in one transaction
+    const tx = db.transaction(['idx', 'meta'], 'readwrite');
+    snap.forEach(([k, v]) => tx.objectStore('idx').put(v, k));
+    tx.objectStore('meta').put(state, 'state');
+    await done(tx);
+    dirty.clear();
+  }
+  async function wipe() {
+    index.clear(); Object.assign(meta, { maxTs: 0, user: cfg.user, sync: null });
+    const tx = db.transaction(['idx', 'meta'], 'readwrite');
+    tx.objectStore('idx').clear(); tx.objectStore('meta').clear();
+    await done(tx);
+  }
+
+  // ----- Last.fm client: <=5 req/s, retry on rate limit / 5xx / network -----
+  let nextSlot = 0;
+  async function lfm(params) {
+    const url = 'https://ws.audioscrobbler.com/2.0/?' + new URLSearchParams({ method: 'user.getrecenttracks', user: cfg.user, api_key: cfg.key, format: 'json', limit: '200', ...params });
+    for (let attempt = 0; ; attempt++) {
+      const at = Math.max(Date.now(), nextSlot); nextSlot = at + 210; // 210ms spacing across all workers
+      await sleep(at - Date.now());
+      try {
+        const res = await fetch(url);
+        const body = await res.json().catch(() => ({}));
+        if (res.ok && !body.error) return body.recenttracks;
+        const retryable = res.status >= 500 || res.status === 429 || [8, 11, 16, 29].includes(body.error);
+        if (!retryable || attempt >= 6) throw new Error(`Last.fm ${res.status} ${body.error || ''} ${body.message || ''}`.trim());
+      } catch (e) {
+        if (e.message.startsWith('Last.fm') || attempt >= 6) throw e; // non-retryable API error, or out of retries
+      }
+      await sleep(Math.min(30000, 1000 * 2 ** attempt));
+    }
+  }
+
+  // ----- Sync -----
+  let syncing = false, version = 0, notified = false;
+  const toast = (m, err) => Spicetify.showNotification(m, !!err);
+
+  async function runPages(params, totalPages, pages, dirty) {
+    const queue = [...pages]; let sinceFlush = 0, fetched = meta.sync ? meta.sync.done.length : 0;
+    const worker = async () => {
+      while (queue.length) {
+        const page = queue.shift();
+        const rt = await lfm({ ...params, page });
+        const r = mergeTracks(index, [].concat(rt.track || []));
+        r.dirty.forEach((k) => dirty.add(k));
+        meta.maxTs = Math.max(meta.maxTs, r.maxTs);
+        if (meta.sync) { meta.sync.done.push(page); fetched++; }
+        if (++sinceFlush >= 10) { sinceFlush = 0; await flush(dirty); }
+        if (meta.sync && fetched % 50 === 0) toast(`Played markers: synced ${fetched}/${totalPages} pages`);
+      }
+    };
+    const results = await Promise.allSettled([1, 2, 3, 4].map(worker));
+    await flush(dirty);
+    const failed = results.find((x) => x.status === 'rejected');
+    if (failed) throw failed.reason;
+  }
+
+  async function sync() {
+    if (syncing) return;
+    if (!cfg.key) { if (!notified) { notified = true; toast('Played markers: set your Last.fm API key in the profile menu', true); } return; }
+    if (meta.user !== cfg.user) await wipe();
+    syncing = true;
+    const dirty = new Set();
+    try {
+      if (meta.sync || !meta.maxTs) { // full (or resumed) sync, pinned with `to` so page numbers stay stable
+        if (!meta.sync) {
+          const to = Math.floor(Date.now() / 1000);
+          const first = await lfm({ to, page: 1 });
+          const totalPages = parseInt(first['@attr']?.totalPages, 10) || 1;
+          meta.sync = { to, totalPages, done: [] };
+          const r = mergeTracks(index, [].concat(first.track || []));
+          r.dirty.forEach((k) => dirty.add(k)); meta.maxTs = Math.max(meta.maxTs, r.maxTs); meta.sync.done.push(1);
+          await flush(dirty);
+          toast(`Played markers: syncing ${totalPages} pages of scrobbles in the background`);
+        }
+        const { to, totalPages, done: d } = meta.sync, have = new Set(d);
+        const pages = []; for (let p = 1; p <= totalPages; p++) if (!have.has(p)) pages.push(p);
+        await runPages({ to }, totalPages, pages, dirty);
+        meta.sync = null; await flush(dirty);
+        toast(`Played markers: sync complete (${index.size} keys)`);
+      } else { // incremental
+        const params = { from: meta.maxTs + 1, to: Math.floor(Date.now() / 1000) };
+        const first = await lfm({ ...params, page: 1 });
+        const total = parseInt(first['@attr']?.totalPages, 10) || 1;
+        const r = mergeTracks(index, [].concat(first.track || []));
+        r.dirty.forEach((k) => dirty.add(k)); meta.maxTs = Math.max(meta.maxTs, r.maxTs);
+        await flush(dirty);
+        if (total > 1) await runPages(params, total, Array.from({ length: total - 1 }, (_, i) => i + 2), dirty);
+      }
+      version++; schedule();
+    } catch (e) {
+      log('sync failed', e);
+      toast('Played markers: sync error (' + e.message + ') - will resume', true);
+    } finally { syncing = false; }
+  }
+
+  // ----- DOM: find rows -> track URI (React fiber) -> artist/title -> dot -----
+  const ROW = '.main-trackList-trackListRow, [data-testid="tracklist-row"]';
+  const TITLE = '[data-testid="internal-track-link"], .main-trackList-rowTitle';
+  const style = document.createElement('style');
+  style.textContent = `
+    .pm-dot{position:absolute;left:-12px;top:50%;width:6px;height:6px;margin-top:-7px;border-radius:50%;z-index:2;box-sizing:content-box;border:4px solid transparent;background-clip:padding-box;}
+    .pm-dot.pm-recent{background-color:var(--spice-button,#1ed760);}
+    .pm-dot.pm-old{background-color:var(--spice-subtext,#a7a7a7);opacity:.45;}`;
+  document.head.appendChild(style);
+
+  const metaCache = new Map(); // uri -> {artist,title}
+  function fiberInfo(el) {
+    const key = Object.keys(el).find((k) => k.startsWith('__reactFiber$'));
+    for (let f = key && el[key], n = 0; f && n < 15; f = f.return, n++) {
+      const p = f.memoizedProps;
+      const uri = p && (typeof p.uri === 'string' ? p.uri : p.item && p.item.uri);
+      if (uri && uri.startsWith('spotify:track:')) return { uri, name: p.dragMetadata && p.dragMetadata.name };
+    }
+    return null;
+  }
+  async function resolveMeta(uris) { // fallback when the row doesn't show artist/title
+    const need = uris.filter((u) => !metaCache.has(u));
+    for (let i = 0; i < need.length; i += 50) {
+      const batch = need.slice(i, i + 50);
+      try {
+        const r = await Spicetify.CosmosAsync.get('https://api.spotify.com/v1/tracks?ids=' + batch.map((u) => u.split(':')[2]).join(','));
+        (r.tracks || []).forEach((t, j) => t && metaCache.set(batch[j], { artist: t.artists[0].name, title: t.name }));
+      } catch (e) { log('track metadata fallback failed', e); }
+    }
+  }
+  function decorate(row, info, artist, title) {
+    const cell = (row.querySelector(TITLE) || row).closest('[role="gridcell"]') || row;
+    if (getComputedStyle(cell).position === 'static') cell.style.position = 'relative';
+    let dot = cell.querySelector(':scope > .pm-dot');
+    const entry = lookup(index, artist, title), nowSec = Date.now() / 1000, kind = markerKind(entry, nowSec, cfg.days);
+    if (!kind) { dot && dot.remove(); return; }
+    if (!dot) { dot = document.createElement('span'); cell.prepend(dot); }
+    dot.className = 'pm-dot pm-' + kind;
+    dot.title = formatTooltip(entry, nowSec);
+  }
+
+  let warned = false, pending = false;
+  async function scan() {
+    pending = false;
+    try {
+      const rows = [...document.querySelectorAll(ROW)].filter((r) => !r.parentElement.closest(ROW));
+      const todo = [];
+      for (const row of rows) {
+        const info = fiberInfo(row);
+        if (!info) continue;
+        const stamp = `${info.uri}|${version}|${index.size}`;
+        if (row.dataset.pmStamp === stamp) continue;
+        row.dataset.pmStamp = stamp;
+        const title = (row.querySelector(TITLE) || {}).textContent || info.name;
+        const artist = (row.querySelector('a[href*="/artist/"]') || {}).textContent;
+        if (title && artist) decorate(row, info, artist, title); else todo.push({ row, info });
+      }
+      if (todo.length) {
+        await resolveMeta(todo.map((t) => t.info.uri));
+        todo.forEach(({ row, info }) => { const m = metaCache.get(info.uri); if (m) decorate(row, info, m.artist, m.title); });
+      }
+    } catch (e) { if (!warned) { warned = true; log('row decoration failed (selectors changed?)', e); } }
+  }
+  function schedule() { if (!pending) { pending = true; setTimeout(scan, 150); } }
+  new MutationObserver(schedule).observe(document.body, { childList: true, subtree: true });
+  schedule();
+
+  // ----- Settings UI -----
+  function openSettings() {
+    const el = document.createElement('div');
+    el.style.cssText = 'display:flex;flex-direction:column;gap:12px;color:var(--spice-text)';
+    const field = (label, id, val, type = 'text') => `<label style="display:flex;flex-direction:column;gap:4px">${label}<input id="${id}" type="${type}" value="${val}" style="padding:6px;border-radius:4px;border:1px solid var(--spice-subtext);background:var(--spice-main);color:var(--spice-text)"></label>`;
+    el.innerHTML = field('Last.fm username', 'pm-user', cfg.user) + field('Last.fm API key', 'pm-key', cfg.key, 'password') + field('Recent = played within N days', 'pm-days', cfg.days, 'number') +
+      `<div style="display:flex;gap:8px"><button id="pm-save" class="main-buttons-button main-button-primary">Save</button><button id="pm-reset" class="main-buttons-button main-button-secondary">Resync from scratch</button></div><div id="pm-status" style="font-size:12px;opacity:.7"></div>`;
+    const $ = (id) => el.querySelector('#' + id);
+    $('pm-status').textContent = `${index.size} keys indexed` + (meta.sync ? ` (full sync ${meta.sync.done.length}/${meta.sync.totalPages} pages)` : '');
+    const save = () => { cfg.set('user', $('pm-user').value.trim() || 'mkny13'); cfg.set('apikey', $('pm-key').value.trim()); cfg.set('days', $('pm-days').value); notified = false; version++; schedule(); };
+    $('pm-save').onclick = () => { save(); sync(); Spicetify.PopupModal.hide(); };
+    $('pm-reset').onclick = async () => { save(); if (syncing) return toast('Played markers: a sync is running, try again shortly', true); await wipe(); version++; schedule(); sync(); Spicetify.PopupModal.hide(); };
+    Spicetify.PopupModal.display({ title: 'Played markers settings', content: el });
+  }
+  new Spicetify.Menu.Item('Played markers settings', false, openSettings);
+
+  sync();
+  setInterval(sync, 10 * 60 * 1000);
+  log('ready;', index.size, 'keys');
+})();
+}
