@@ -312,7 +312,7 @@ if (typeof window !== 'undefined') {
     $('pm-reset').onclick = async () => { save(); if (syncing) return toast('Played markers: a sync is running, try again shortly', true); await wipe(); version++; schedule(); sync(); Spicetify.PopupModal.hide(); };
     Spicetify.PopupModal.display({ title: 'Played markers settings', content: el });
   }
-  new Spicetify.Menu.Item('Played markers settings', false, openSettings);
+  new Spicetify.Menu.Item('Played markers settings', false, openSettings).register();
 
   sync();
   setInterval(sync, 10 * 60 * 1000);
