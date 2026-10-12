@@ -175,8 +175,55 @@ function jukeboxToast({ toAdd, already }) {
   return already.length ? 'Already in Mental Jukebox' : 'No tracks to add';
 }
 
+const COPY_FILTERS = ['all', 'notWithin', 'never', 'within'];
+const COPY_SORTS = ['keep', 'oldest', 'newest', 'count'];
+
+function checkCopyOpts({ filter, days, sort }) {
+  if (!COPY_FILTERS.includes(filter)) throw new Error(`Unknown filter: ${filter}`);
+  if (!COPY_SORTS.includes(sort)) throw new Error(`Unknown sort: ${sort}`);
+  if ((filter === 'notWithin' || filter === 'within') && !(Number.isInteger(days) && days > 0)) throw new Error(`days must be a positive integer: ${days}`);
+}
+
+/**
+ * Plan a filtered, sorted copy of a tracklist by Last.fm last-played date. `tracks` is [{uri, artist, title}] in source
+ * order. Uses the same song-level lookup and "within" rule as the dots. Ties keep source order; duplicates are kept;
+ * non-track URIs are skipped. Returns {uris, matched, total, skipped}.
+ */
+function planCopy(tracks, index, opts, nowSec) {
+  checkCopyOpts(opts);
+  const { filter, days, sort } = opts;
+  let skipped = 0;
+  const rows = [];
+  for (const t of tracks) {
+    if (typeof t.uri !== 'string' || !t.uri.startsWith('spotify:track:')) { skipped++; continue; }
+    const entry = asMatch(lookup(index, t.artist, t.title)).song;
+    const within = !!entry && daysAgo(entry.last, nowSec) <= days;
+    const keep = filter === 'all' || (filter === 'never' && !entry) || (filter === 'within' && within) || (filter === 'notWithin' && !within);
+    if (keep) rows.push({ uri: t.uri, last: entry ? entry.last : null, count: entry ? entry.count : 0, i: rows.length });
+  }
+  const cmp = {
+    keep: () => 0,
+    oldest: (a, b) => (a.last ?? -Infinity) - (b.last ?? -Infinity),
+    newest: (a, b) => (b.last ?? -Infinity) - (a.last ?? -Infinity),
+    count: (a, b) => b.count - a.count,
+  }[sort];
+  rows.sort((a, b) => (cmp(a, b) || a.i - b.i));
+  return { uris: rows.map((r) => r.uri), matched: rows.length, total: tracks.length, skipped };
+}
+
+/** Name for the copied playlist, e.g. "Road Trip (not played 90d · oldest first)". */
+function copyName(sourceName, opts) {
+  checkCopyOpts(opts);
+  const { filter, days, sort } = opts;
+  const label = filter === 'all' ? (sort === 'keep' ? 'copy' : 'sorted')
+    : filter === 'never' ? 'never played'
+    : filter === 'within' ? `played ${days}d` : `not played ${days}d`;
+  const suffix = { keep: '', oldest: ' · oldest first', newest: ' · newest first', count: ' · most played' }[sort];
+  return `${sourceName} (${label}${suffix})`;
+}
+
 if (typeof module !== 'undefined') {
-  module.exports = { JUKEBOX_DEFAULT_ID, planJukeboxAdd, jukeboxToast, cleanString, normKey, looseKey, exactKey, parseTrack, mergeTracks, lookup, markerKind, formatTooltip, daysAgo, playerLabel };
+  module.exports = { planCopy, copyName, JUKEBOX_DEFAULT_ID, planJukeboxAdd, jukeboxToast, cleanString, normKey, looseKey, exactKey, parseTrack, mergeTracks, lookup, markerKind, formatTooltip, daysAgo, playerLabel };
 }
 
 // ---------------------------------------------------------------------------
