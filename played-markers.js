@@ -318,15 +318,18 @@ if (typeof window !== 'undefined') {
     }
   }
   // ----- Mental Jukebox: playlist membership cache, context-menu add, row badge -----
-  let jukeboxSet = new Set(), jukeboxId = null, jukeboxLoaded = false, lastJukeboxRefresh = 0;
+  let jukeboxSet = new Set(), jukeboxId = null, jukeboxLoaded = false, jukeboxRefreshing = false, lastJukeboxRefresh = 0;
   const jukeboxUri = () => 'spotify:playlist:' + cfg.jukebox;
   async function refreshJukebox() {
+    if (jukeboxRefreshing) return; // interval/manual/visibility triggers are idempotent; skip duplicate in-flight fetches
+    jukeboxRefreshing = true;
     const id = cfg.jukebox;
     try {
       const c = await Spicetify.Platform.PlaylistAPI.getContents(jukeboxUri());
       jukeboxSet = new Set((c.items || []).map((i) => i.uri).filter(Boolean));
       jukeboxId = id; jukeboxLoaded = true; lastJukeboxRefresh = Date.now(); version++; schedule();
     } catch (e) { log('jukebox refresh failed', e); }
+    finally { jukeboxRefreshing = false; }
   }
   async function addToJukebox(uris) {
     try {
