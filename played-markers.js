@@ -109,8 +109,16 @@ function formatTooltip(entry, nowSec, days) {
   return `Last played ${d.getDate()} ${MONTHS[d.getMonth()]} ${d.getFullYear()} (${ago}) · ${counts}`;
 }
 
+/** Player-bar label: short visible text plus the full tooltip. entry === null means never scrobbled. */
+function playerLabel(entry, nowSec, days = 0) {
+  if (!entry) return { short: 'never played', tooltip: 'Never played' };
+  const n = daysAgo(entry.last, nowSec);
+  const short = n === 0 ? 'played today' : n === 1 ? 'played 1 day ago' : `played ${n} days ago`;
+  return { short, tooltip: formatTooltip(entry, nowSec, days) };
+}
+
 if (typeof module !== 'undefined') {
-  module.exports = { cleanString, normKey, looseKey, parseTrack, mergeTracks, lookup, markerKind, formatTooltip, daysAgo };
+  module.exports = { cleanString, normKey, looseKey, parseTrack, mergeTracks, lookup, markerKind, formatTooltip, daysAgo, playerLabel };
 }
 
 // ---------------------------------------------------------------------------
@@ -258,7 +266,6 @@ if (typeof window !== 'undefined') {
   const TITLE = '[data-testid="internal-track-link"], .main-trackList-rowTitle';
   const PLAYER_BAR = '[data-testid="now-playing-bar"], .main-player, [role="region"][aria-label="Player"]';
   const PLAYER_TITLE = '[data-testid="now-playing-track-link"], .main-trackInfo-trackName a, [data-testid="context-item-link-artist"] + * a';
-  const PLAYER_ARTIST = '[data-testid="now-playing-artist-link"], .main-trackInfo-artists a';
   const style = document.createElement('style');
   style.textContent = `
     .pm-host{position:relative;overflow:visible !important;}
@@ -266,7 +273,8 @@ if (typeof window !== 'undefined') {
     .pm-dot::before{content:"";box-sizing:border-box;width:8px;height:8px;border-radius:50%;}
     .pm-dot.pm-recent::before{background-color:var(--spice-button,#1ed760);}
     .pm-dot.pm-old::before{border:2px solid var(--spice-subtext,#a7a7a7);background:transparent;}
-    .pm-player-info{font-size:11px;color:var(--spice-subtext);margin-left:8px;white-space:nowrap;}`;
+    .pm-player-info{font-size:11px;color:var(--spice-subtext);margin-left:8px;white-space:nowrap;}
+    .pm-player-info.pm-never{opacity:.55;font-style:italic;}`;
   document.head.appendChild(style);
 
   const metaCache = new Map(); // uri -> {artist,title}
@@ -276,17 +284,6 @@ if (typeof window !== 'undefined') {
       const p = f.memoizedProps;
       const uri = p && (typeof p.uri === 'string' ? p.uri : p.item && p.item.uri);
       if (uri && uri.startsWith('spotify:track:')) return { uri, name: p.dragMetadata && p.dragMetadata.name };
-    }
-    return null;
-  }
-  function playerBarFiberInfo() {
-    const bar = document.querySelector(PLAYER_BAR);
-    if (!bar) return null;
-    const key = Object.keys(bar).find((k) => k.startsWith('__reactFiber$'));
-    for (let f = key && bar[key], n = 0; f && n < 15; f = f.return, n++) {
-      const p = f.memoizedProps;
-      const track = p && (p.track || p.item);
-      if (track && track.uri && track.uri.startsWith('spotify:track:')) return { uri: track.uri, name: track.name, artists: track.artists };
     }
     return null;
   }
@@ -317,21 +314,31 @@ if (typeof window !== 'undefined') {
       el.removeAttribute('title');
     } else el.title = text;
   }
-  function decoratePlayerBar(artist, title) {
+  // The label is captured once per song (songchange) and then only re-attached to the DOM, never recomputed:
+  // a sync that scrobbles the current play must not flip it to "today". Copy the entry, the index mutates it in place.
+  let playerLabelCur = null; // {short, tooltip, never}
+  function capturePlayerEntry() {
+    const item = Spicetify.Player.data && Spicetify.Player.data.item;
+    const artist = item && item.artists && item.artists[0] && item.artists[0].name, title = item && item.name;
+    if (!artist || !title) { playerLabelCur = null; return updatePlayerBar(); }
+    const found = lookup(index, artist, title);
+    const entry = found ? { ...found, recent: found.recent && found.recent.slice() } : null;
+    playerLabelCur = { ...playerLabel(entry, Date.now() / 1000, cfg.days), never: !entry };
+    updatePlayerBar();
+  }
+  function updatePlayerBar() {
     const bar = document.querySelector(PLAYER_BAR);
-    if (!bar) return;
-    const titleEl = bar.querySelector(PLAYER_TITLE);
+    let infoEl = bar && bar.querySelector('.pm-player-info');
+    if (!playerLabelCur) { infoEl && infoEl.remove(); return; }
+    const titleEl = bar && bar.querySelector(PLAYER_TITLE);
     if (!titleEl) return;
-    let infoEl = bar.querySelector('.pm-player-info');
-    const entry = lookup(index, artist, title), nowSec = Date.now() / 1000;
-    if (!entry) { infoEl && infoEl.remove(); return; }
     if (!infoEl) {
       infoEl = document.createElement('span');
-      infoEl.className = 'pm-player-info';
       titleEl.parentNode.insertBefore(infoEl, titleEl.nextSibling);
     }
-    infoEl.textContent = formatTooltip(entry, nowSec, cfg.days);
-    infoEl.title = formatTooltip(entry, nowSec, cfg.days);
+    infoEl.className = 'pm-player-info' + (playerLabelCur.never ? ' pm-never' : '');
+    if (infoEl.textContent !== playerLabelCur.short) infoEl.textContent = playerLabelCur.short;
+    infoEl.title = playerLabelCur.tooltip;
   }
 
   let warned = false, pending = false, playerWarned = false;
@@ -355,25 +362,13 @@ if (typeof window !== 'undefined') {
         todo.forEach(({ row, info }) => { const m = metaCache.get(info.uri); if (m) decorate(row, info, m.artist, m.title); });
       }
     } catch (e) { if (!warned) { warned = true; log('row decoration failed (selectors changed?)', e); } }
-    // Player bar
-    try {
-      const fiber = playerBarFiberInfo();
-      if (fiber) {
-        let artist, title;
-        if (fiber.artists && fiber.artists.length) {
-          artist = fiber.artists[0].name;
-        } else {
-          const artistEl = document.querySelector(PLAYER_ARTIST);
-          artist = artistEl && artistEl.textContent;
-        }
-        title = fiber.name || (document.querySelector(PLAYER_TITLE) || {}).textContent;
-        if (artist && title) decoratePlayerBar(artist, title);
-      }
-    } catch (e) { if (!playerWarned) { playerWarned = true; log('player bar decoration failed (selectors changed?)', e); } }
+    try { updatePlayerBar(); } catch (e) { if (!playerWarned) { playerWarned = true; log('player bar decoration failed (selectors changed?)', e); } }
   }
   function schedule() { if (!pending) { pending = true; setTimeout(scan, 150); } }
   new MutationObserver(schedule).observe(document.body, { childList: true, subtree: true });
   schedule();
+  if (Spicetify.Player && Spicetify.Player.addEventListener) Spicetify.Player.addEventListener('songchange', capturePlayerEntry);
+  capturePlayerEntry();
 
   // ----- Settings UI -----
   function openSettings() {
