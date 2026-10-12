@@ -1,6 +1,6 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const { normKey, looseKey, parseTrack, mergeTracks, lookup, markerKind, formatTooltip, playerLabel, planJukeboxAdd, jukeboxToast, JUKEBOX_DEFAULT_ID } = require('../played-markers.js');
+const { normKey, looseKey, exactKey, parseTrack, mergeTracks, lookup, markerKind, formatTooltip, playerLabel, planJukeboxAdd, jukeboxToast, JUKEBOX_DEFAULT_ID } = require('../played-markers.js');
 
 const same = (a, b) => assert.equal(normKey(...a), normKey(...b), `${a} vs ${b}`);
 const differ = (a, b) => assert.notEqual(normKey(...a), normKey(...b), `${a} vs ${b}`);
@@ -54,14 +54,16 @@ test('mergeTracks counts, keeps latest, is order independent', () => {
   assert.equal(r.added, 2); assert.equal(r.maxTs, 300);
   assert.deepEqual(idx.get(normKey('Queen', 'Bohemian Rhapsody')), { last: 300, count: 2, recent: [100, 300] });
   const rev = new Map(); mergeTracks(rev, [...page1].reverse(), NOW);
-  assert.deepEqual([...rev], [...idx]);
+  const sorted = (m) => [...m].sort(([a], [b]) => a.localeCompare(b));
+  assert.deepEqual(sorted(rev), sorted(idx));
   mergeTracks(idx, [raw('Queen', 'Bohemian Rhapsody', 500)], NOW);
   assert.deepEqual(idx.get(normKey('Queen', 'Bohemian Rhapsody')), { last: 500, count: 3, recent: [100, 300, 500] });
 });
 test('lookup falls back to loose key', () => {
   const idx = new Map(); mergeTracks(idx, [raw('Nirvana', 'Dont Look Back', 10)]);
-  assert.equal(lookup(idx, 'Nirvana', "Don't Look Back").count, 1);
-  assert.equal(lookup(idx, 'Nirvana', 'Other'), null);
+  assert.equal(lookup(idx, 'Nirvana', "Don't Look Back").song.count, 1);
+  assert.equal(lookup(idx, 'Nirvana', "Don't Look Back").recording, null);
+  assert.deepEqual(lookup(idx, 'Nirvana', 'Other'), { recording: null, song: null });
 });
 test('markerKind and tooltip', () => {
   const now = Date.UTC(2026, 9, 10, 12) / 1000, last = Date.UTC(2026, 9, 3, 12) / 1000;
@@ -113,4 +115,71 @@ test('jukeboxToast reflects what happened', () => {
   assert.equal(jukeboxToast({ toAdd: ['a', 'b'], already: ['c'] }), 'Added 2 tracks to Mental Jukebox (1 already there)');
   assert.equal(jukeboxToast({ toAdd: [], already: [] }), 'No tracks to add');
   assert.equal(JUKEBOX_DEFAULT_ID, '1mdo4WRTdwQURmqxy0EhxX');
+});
+
+// ----- Recording-level (exact) vs song-level counts -----
+const TWEEZER_MSG = 'Tweezer (Live at Madison Square Garden, New York, NY, 12/31/97)';
+const TWEEZER_HAMPTON = 'Tweezer - Live at Hampton Coliseum, 11/21/98';
+const DAY = 86400, T0 = Date.UTC(2026, 2, 3, 12) / 1000; // 3 Mar 2026
+
+test('exactKey keeps parentheticals, dates, venues, brackets, "- Live" and feat.; normalizes case, spaces, accents, quotes', () => {
+  assert.equal(exactKey('Phish', TWEEZER_MSG), '=phish|tweezer (live at madison square garden, new york, ny, 12/31/97)');
+  assert.notEqual(exactKey('Phish', TWEEZER_MSG), exactKey('Phish', 'Tweezer (Live at Madison Square Garden, New York, NY, 12/30/97)'));
+  assert.notEqual(exactKey('Phish', TWEEZER_HAMPTON), exactKey('Phish', 'Tweezer'));
+  assert.notEqual(exactKey('Queen', 'Bohemian Rhapsody [2011 Remaster]'), exactKey('Queen', 'Bohemian Rhapsody'));
+  assert.notEqual(exactKey('Drake', 'Hotline Bling (feat. Rihanna)'), exactKey('Drake', 'Hotline Bling'));
+  assert.equal(exactKey('Sigur Rós', '  Hoppípolla   (Live)'), exactKey('sigur ros', 'hoppipolla (live)'));
+  assert.equal(exactKey('Guns N’ Roses', 'Sweet Child O’ Mine'), exactKey("Guns N' Roses", "Sweet Child O' Mine"));
+  assert.equal(exactKey('The Beatles', 'Hey Jude'), exactKey('Beatles', 'hey jude'));
+  // the three key spaces never collide
+  const keys = [exactKey('A', 'B'), normKey('A', 'B'), looseKey('A', 'B')];
+  assert.equal(new Set(keys).size, 3);
+});
+
+test('two live versions of the same song: separate recording counts, merged song count', () => {
+  const idx = new Map();
+  const tracks = [
+    raw('Phish', TWEEZER_MSG, T0 - 30 * DAY), raw('Phish', TWEEZER_MSG, T0),
+    ...Array.from({ length: 5 }, (_, i) => raw('Phish', TWEEZER_HAMPTON, T0 + (i + 1) * DAY)),
+    raw('Phish', 'Tweezer', T0 - 100 * DAY),
+  ];
+  const r = mergeTracks(idx, tracks, T0 + 10 * DAY);
+  assert.ok(r.dirty.has(exactKey('Phish', TWEEZER_MSG)) && r.dirty.has(normKey('Phish', 'Tweezer')));
+  const msg = lookup(idx, 'Phish', TWEEZER_MSG), hampton = lookup(idx, 'Phish', TWEEZER_HAMPTON);
+  assert.equal(msg.recording.count, 2); assert.equal(msg.recording.last, T0);
+  assert.equal(hampton.recording.count, 5); assert.equal(hampton.recording.last, T0 + 5 * DAY);
+  assert.equal(msg.song.count, 8); assert.equal(msg.song, hampton.song);
+  assert.equal(msg.song.last, T0 + 5 * DAY);
+  // a version you never heard: no recording entry, song still found
+  const other = lookup(idx, 'Phish', 'Tweezer (Live at Alpine Valley, 7/10/93)');
+  assert.equal(other.recording, null); assert.equal(other.song.count, 8);
+  // tooltip shows both levels
+  assert.equal(formatTooltip(msg, T0 + 10 * DAY, 30),
+    'This recording: played 2× · last 3 Mar 2026\nSong overall: played 8× · last 8 Mar 2026');
+  assert.equal(formatTooltip(other, T0 + 10 * DAY, 30),
+    'This recording: never played\nSong overall: played 8× · last 8 Mar 2026');
+});
+
+test('studio track with one version: exact == strict, single-line tooltip', () => {
+  const idx = new Map(), now = T0 + 7 * DAY;
+  mergeTracks(idx, [raw('Radiohead', 'Karma Police', T0 - DAY), raw('Radiohead', 'Karma Police', T0)], now);
+  const m = lookup(idx, 'Radiohead', 'Karma Police');
+  assert.deepEqual(m.recording, m.song);
+  assert.equal(m.recording.count, 2);
+  assert.equal(formatTooltip(m, now, 30), 'Last played 3 Mar 2026 (7 days ago) · 2 plays in last 30 days · 2 total');
+  assert.equal(formatTooltip(m, now, 0), 'Last played 3 Mar 2026 (7 days ago) · 2 plays');
+  assert.equal(playerLabel(m, now).tooltip, 'Last played 3 Mar 2026 (7 days ago) · 2 plays');
+  assert.deepEqual(playerLabel(lookup(idx, 'Radiohead', 'Creep'), now), { short: 'never played', tooltip: 'Never played' });
+});
+
+test('dot colour follows the song-level entry, not the recording', () => {
+  const idx = new Map(), now = T0 + 100 * DAY;
+  mergeTracks(idx, [raw('Phish', TWEEZER_MSG, T0), raw('Phish', TWEEZER_HAMPTON, now - DAY)], now);
+  const msg = lookup(idx, 'Phish', TWEEZER_MSG);
+  assert.equal(markerKind(msg.recording, now, 30), 'old'); // this recording alone would be old
+  assert.equal(markerKind(msg, now, 30), 'recent'); // but the song was played yesterday
+  assert.equal(markerKind(lookup(idx, 'Phish', 'Fluffhead'), now, 30), null);
+  const label = playerLabel(msg, now, 30);
+  assert.equal(label.short, 'played 1 day ago');
+  assert.match(label.tooltip, /^This recording: played 1× · last 3 Mar 2026\nSong overall: played 2× · last /);
 });

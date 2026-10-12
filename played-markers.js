@@ -41,6 +41,22 @@ function looseKey(artist, title) {
   return '~' + cleanString(artist, { artist: true }).replace(/\s+/g, '') + '|' + t.replace(/\s+/g, '');
 }
 
+/**
+ * Recording-level key: the full title with only case, whitespace, diacritics and quotes normalized, so
+ * "(Live at MSG 12/31/97)", "[2011 Remaster]", "- Live" and "feat." parts stay and each live version is its own entry.
+ * Scrobbles from Spotify keep Spotify's title, so this matches the row's own title text.
+ */
+function exactKey(artist, title) {
+  const t = String(title || '')
+    .normalize('NFD').replace(/[̀-ͯ]/g, '')
+    .toLowerCase()
+    .replace(/[‘’ʼ`´]/g, "'")
+    .replace(/[“”„]/g, '"')
+    .replace(/\s+/g, ' ')
+    .trim();
+  return '=' + cleanString(artist, { artist: true }) + '|' + t;
+}
+
 /** One raw Last.fm track -> {artist,title,ts}, or null for now-playing / undated entries. */
 function parseTrack(t) {
   if (!t || (t['@attr'] && t['@attr'].nowplaying) || !t.date || !t.date.uts) return null;
@@ -68,14 +84,15 @@ function bump(index, key, ts, nowSec) {
   if (e.recent.length && e.recent[0] <= cutoff) e.recent = e.recent.filter((t) => t > cutoff);
 }
 
-/** Merge a page of raw Last.fm tracks into index (Map). Returns {added, maxTs, dirty:Set<key>}. */
+/** Merge a page of raw Last.fm tracks into index (Map). Bumps the exact, strict and loose keys. Returns {added, maxTs, dirty:Set<key>}. */
 function mergeTracks(index, rawTracks, nowSec = Date.now() / 1000) {
   let added = 0, maxTs = 0;
   const dirty = new Set();
   for (const raw of rawTracks) {
     const p = parseTrack(raw);
     if (!p) continue;
-    const k1 = normKey(p.artist, p.title), k2 = looseKey(p.artist, p.title);
+    const k0 = exactKey(p.artist, p.title), k1 = normKey(p.artist, p.title), k2 = looseKey(p.artist, p.title);
+    bump(index, k0, p.ts, nowSec); dirty.add(k0);
     bump(index, k1, p.ts, nowSec); dirty.add(k1);
     if (k2 !== k1) { bump(index, k2, p.ts, nowSec); dirty.add(k2); }
     added++;
@@ -84,37 +101,60 @@ function mergeTracks(index, rawTracks, nowSec = Date.now() / 1000) {
   return { added, maxTs, dirty };
 }
 
-/** Strict key first, then the loose fallback. */
+/**
+ * Returns {recording, song}: `recording` is the exact-title entry (this version), `song` the strict key, then the
+ * loose fallback (all versions merged). Both null when never scrobbled. A future, more precise recording source
+ * (e.g. Spotify streaming history keyed by track URI) can fill `recording` here without changing callers.
+ */
 function lookup(index, artist, title) {
-  return index.get(normKey(artist, title)) || index.get(looseKey(artist, title)) || null;
+  const recording = index.get(exactKey(artist, title)) || null;
+  const song = index.get(normKey(artist, title)) || index.get(looseKey(artist, title)) || recording;
+  return { recording, song };
+}
+
+/** Accepts a lookup() result or a bare entry (treated as both levels). */
+function asMatch(m) {
+  if (m && typeof m === 'object' && ('song' in m || 'recording' in m)) return { recording: m.recording || null, song: m.song || m.recording || null };
+  return { recording: m || null, song: m || null };
 }
 
 const MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
 
 function daysAgo(last, nowSec) { return Math.max(0, Math.floor((nowSec - last) / 86400)); }
 
-function markerKind(entry, nowSec, days) {
+/** Dot colour follows the song-level entry. */
+function markerKind(match, nowSec, days) {
+  const entry = asMatch(match).song;
   if (!entry) return null;
   return daysAgo(entry.last, nowSec) <= days ? 'recent' : 'old';
 }
 
-function formatTooltip(entry, nowSec, days) {
-  const d = new Date(entry.last * 1000), n = daysAgo(entry.last, nowSec);
+function fmtDate(ts) { const d = new Date(ts * 1000); return `${d.getDate()} ${MONTHS[d.getMonth()]} ${d.getFullYear()}`; }
+
+/** One line when recording and song agree (studio track, single version); two lines ("\n") when they differ. */
+function formatTooltip(match, nowSec, days) {
+  const { recording, song: entry } = asMatch(match);
+  if (recording !== entry && !(recording && recording.count === entry.count && recording.last === entry.last)) {
+    const level = (e) => e ? `played ${e.count}× · last ${fmtDate(e.last)}` : 'never played';
+    return `This recording: ${level(recording)}\nSong overall: ${level(entry)}`;
+  }
+  const n = daysAgo(entry.last, nowSec);
   const ago = n === 0 ? 'today' : n === 1 ? '1 day ago' : `${n} days ago`;
   const plays = (c) => `${c} ${c === 1 ? 'play' : 'plays'}`;
   const inWindow = days > 0 && entry.recent ? entry.recent.filter((t) => daysAgo(t, nowSec) <= days).length : 0;
   const counts = inWindow > 0
     ? `${plays(inWindow)} in last ${days} ${days === 1 ? 'day' : 'days'} · ${entry.count} total`
     : plays(entry.count);
-  return `Last played ${d.getDate()} ${MONTHS[d.getMonth()]} ${d.getFullYear()} (${ago}) · ${counts}`;
+  return `Last played ${fmtDate(entry.last)} (${ago}) · ${counts}`;
 }
 
-/** Player-bar label: short visible text plus the full tooltip. entry === null means never scrobbled. */
-function playerLabel(entry, nowSec, days = 0) {
+/** Player-bar label: short visible text (song level) plus the full tooltip. No song entry means never scrobbled. */
+function playerLabel(match, nowSec, days = 0) {
+  const entry = asMatch(match).song;
   if (!entry) return { short: 'never played', tooltip: 'Never played' };
   const n = daysAgo(entry.last, nowSec);
   const short = n === 0 ? 'played today' : n === 1 ? 'played 1 day ago' : `played ${n} days ago`;
-  return { short, tooltip: formatTooltip(entry, nowSec, days) };
+  return { short, tooltip: formatTooltip(match, nowSec, days) };
 }
 
 const JUKEBOX_DEFAULT_ID = '1mdo4WRTdwQURmqxy0EhxX';
@@ -136,7 +176,7 @@ function jukeboxToast({ toAdd, already }) {
 }
 
 if (typeof module !== 'undefined') {
-  module.exports = { JUKEBOX_DEFAULT_ID, planJukeboxAdd, jukeboxToast, cleanString, normKey, looseKey, parseTrack, mergeTracks, lookup, markerKind, formatTooltip, daysAgo, playerLabel };
+  module.exports = { JUKEBOX_DEFAULT_ID, planJukeboxAdd, jukeboxToast, cleanString, normKey, looseKey, exactKey, parseTrack, mergeTracks, lookup, markerKind, formatTooltip, daysAgo, playerLabel };
 }
 
 // ---------------------------------------------------------------------------
@@ -159,13 +199,13 @@ if (typeof window !== 'undefined') {
   const log = (...a) => console.log('[played-markers]', ...a);
   const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
-  // ----- IndexedDB: stores "idx" (key -> {last,count,recent:[ts...]}) and "meta" ({maxTs, sync}) -----
+  // ----- IndexedDB: stores "idx" (=exact | strict | ~loose key -> {last,count,recent:[ts...]}) and "meta" ({maxTs, sync}) -----
   const db = await new Promise((resolve, reject) => {
-    const r = indexedDB.open('played-markers', 2);
+    const r = indexedDB.open('played-markers', 3);
     r.onupgradeneeded = (ev) => {
       const d = r.result;
       if (ev.oldVersion < 1) { d.createObjectStore('idx'); d.createObjectStore('meta'); }
-      else if (ev.oldVersion < 2) { r.transaction.objectStore('idx').clear(); r.transaction.objectStore('meta').clear(); } // v2 adds entry.recent: wipe, full resync
+      else if (ev.oldVersion < 3) { r.transaction.objectStore('idx').clear(); r.transaction.objectStore('meta').clear(); } // v2 added entry.recent, v3 adds exact (=) recording keys: wipe, full resync
     };
     r.onsuccess = () => resolve(r.result);
     r.onerror = () => reject(r.error);
@@ -368,16 +408,18 @@ if (typeof window !== 'undefined') {
     const cell = resolveCell(row);
     cell.classList.add('pm-host');
     let dot = cell.querySelector(':scope > .pm-dot');
-    const entry = lookup(index, artist, title), nowSec = Date.now() / 1000, kind = markerKind(entry, nowSec, cfg.days);
+    const match = lookup(index, artist, title), nowSec = Date.now() / 1000, kind = markerKind(match, nowSec, cfg.days);
     if (!kind) { if (dot) { dot._tippy && dot._tippy.destroy(); dot.remove(); } return; }
     if (!dot) { dot = document.createElement('span'); cell.prepend(dot); }
     dot.className = 'pm-dot pm-' + kind;
-    setTip(dot, formatTooltip(entry, nowSec, cfg.days));
+    setTip(dot, formatTooltip(match, nowSec, cfg.days));
   }
   function setTip(el, text) { // Spicetify.Tippy when available, native title otherwise
     if (typeof Spicetify.Tippy === 'function') {
-      if (el._tippy) el._tippy.setContent(text);
-      else Spicetify.Tippy(el, { ...(Spicetify.TippyProps || {}), content: text, delay: [100, 0], placement: 'top' });
+      let content = text;
+      if (text.includes('\n')) { content = document.createElement('div'); content.style.whiteSpace = 'pre-line'; content.textContent = text; } // two-level tooltip
+      if (el._tippy) el._tippy.setContent(content);
+      else Spicetify.Tippy(el, { ...(Spicetify.TippyProps || {}), content, delay: [100, 0], placement: 'top' });
       el.removeAttribute('title');
     } else el.title = text;
   }
@@ -389,8 +431,9 @@ if (typeof window !== 'undefined') {
     const artist = item && item.artists && item.artists[0] && item.artists[0].name, title = item && item.name;
     if (!artist || !title) { playerLabelCur = null; return updatePlayerBar(); }
     const found = lookup(index, artist, title);
-    const entry = found ? { ...found, recent: found.recent && found.recent.slice() } : null;
-    playerLabelCur = { ...playerLabel(entry, Date.now() / 1000, cfg.days), never: !entry };
+    const copy = (e) => e ? { ...e, recent: e.recent && e.recent.slice() } : null;
+    const match = { recording: copy(found.recording), song: copy(found.song) };
+    playerLabelCur = { ...playerLabel(match, Date.now() / 1000, cfg.days), never: !match.song };
     updatePlayerBar();
   }
   function updatePlayerBar() {
