@@ -429,6 +429,8 @@ if (typeof window !== 'undefined') {
   function schedule() { if (!pending) { pending = true; setTimeout(scan, 150); } }
   new MutationObserver(schedule).observe(document.body, { childList: true, subtree: true });
   schedule();
+  // No teardown: the songchange listener, MutationObserver and setIntervals all live for the
+  // whole Spotify session (Spicetify extensions are never unloaded), so none is provided.
   if (Spicetify.Player && Spicetify.Player.addEventListener) Spicetify.Player.addEventListener('songchange', capturePlayerEntry);
   capturePlayerEntry();
 
