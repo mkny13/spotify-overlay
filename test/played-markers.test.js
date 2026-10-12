@@ -1,6 +1,6 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const { normKey, looseKey, parseTrack, mergeTracks, lookup, markerKind, formatTooltip } = require('../played-markers.js');
+const { normKey, looseKey, parseTrack, mergeTracks, lookup, markerKind, formatTooltip, playerLabel } = require('../played-markers.js');
 
 const same = (a, b) => assert.equal(normKey(...a), normKey(...b), `${a} vs ${b}`);
 const differ = (a, b) => assert.notEqual(normKey(...a), normKey(...b), `${a} vs ${b}`);
@@ -88,4 +88,15 @@ test('formatTooltip shows plays within the window', () => {
   assert.match(formatTooltip({ last, count: 12, recent: [last] }, now, 1), /· 12 plays$/);
   assert.match(formatTooltip({ last: now - d, count: 5, recent: [now - d] }, now, 1), /· 1 play in last 1 day · 5 total$/);
   assert.match(formatTooltip({ last, count: 12, recent: [now - 100 * d] }, now, 30), /· 12 plays$/);
+});
+
+test('playerLabel: never, today, 1 day, N days, old date', () => {
+  const now = Date.UTC(2026, 9, 10, 12) / 1000, d = 86400;
+  assert.deepEqual(playerLabel(null, now), { short: 'never played', tooltip: 'Never played' });
+  assert.deepEqual(playerLabel({ last: now - 60, count: 1 }, now), { short: 'played today', tooltip: 'Last played 10 Oct 2026 (today) · 1 play' });
+  assert.deepEqual(playerLabel({ last: now - d, count: 2 }, now), { short: 'played 1 day ago', tooltip: 'Last played 9 Oct 2026 (1 day ago) · 2 plays' });
+  assert.deepEqual(playerLabel({ last: now - 7 * d, count: 12 }, now), { short: 'played 7 days ago', tooltip: 'Last played 3 Oct 2026 (7 days ago) · 12 plays' });
+  const old = playerLabel({ last: Date.UTC(2025, 2, 12, 12) / 1000, count: 3 }, now);
+  assert.equal(old.short, 'played 577 days ago');
+  assert.match(old.tooltip, /^Last played 12 Mar 2025 \(577 days ago\) · 3 plays$/);
 });
