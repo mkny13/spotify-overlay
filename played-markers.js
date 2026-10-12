@@ -546,6 +546,83 @@ if (typeof window !== 'undefined') {
   }
   new Spicetify.Menu.Item('Played markers settings', false, openSettings).register();
 
+  // ----- Copy by last played: context menu -> preview modal -> new playlist (local index only, never writes to the source) -----
+  const isLikedUri = (u) => /^spotify:(?:user:[^:]+:)?collection(?::tracks)?$/.test(u);
+  const isPlaylistUri = (u) => /^spotify:(?:user:[^:]+:)?playlist(?:-v2)?:/.test(u);
+  const toCopyTrack = (i) => ({ uri: i.uri, artist: i.artists && i.artists[0] ? i.artists[0].name : '', title: i.name || '' });
+  async function loadCopySource(uri) {
+    if (isLikedUri(uri)) {
+      const tracks = [];
+      for (let offset = 0, limit = 500; ; offset += limit) {
+        const r = await Spicetify.Platform.LibraryAPI.getTracks({ limit, offset });
+        const items = (r && r.items) || [];
+        items.forEach((i) => tracks.push(toCopyTrack(i)));
+        if (!items.length || items.length < limit || (r.totalLength != null && tracks.length >= r.totalLength)) break;
+      }
+      return { name: 'Liked Songs', tracks };
+    }
+    const P = Spicetify.Platform.PlaylistAPI;
+    const [c, m] = await Promise.all([P.getContents(uri), P.getMetadata(uri)]);
+    return { name: (m && m.name) || 'Playlist', tracks: ((c && c.items) || []).map(toCopyTrack) };
+  }
+  async function createCopy(sourceUri, name, uris) {
+    const newUri = await Spicetify.Platform.RootlistAPI.createPlaylist(name, { before: 'start' });
+    if (!newUri || newUri === sourceUri) throw new Error('could not create the new playlist');
+    for (let i = 0; i < uris.length; i += 100) await Spicetify.Platform.PlaylistAPI.add(newUri, uris.slice(i, i + 100), { after: 'end' });
+    return newUri;
+  }
+  function openCopyModal(sourceUri, source) {
+    const el = document.createElement('div');
+    el.style.cssText = 'display:flex;flex-direction:column;gap:12px;color:var(--spice-text)';
+    const ctl = 'padding:6px;border-radius:4px;border:1px solid var(--spice-subtext);background:var(--spice-main);color:var(--spice-text)';
+    const select = (label, id, opts) => `<label style="display:flex;flex-direction:column;gap:4px">${label}<select id="${id}" style="${ctl}">${opts.map(([v, t]) => `<option value="${v}">${t}</option>`).join('')}</select></label>`;
+    const syncWarn = meta.sync ? `Scrobble history is still syncing (${meta.sync.done.length}/${meta.sync.totalPages} pages) — results may be incomplete.`
+      : !meta.maxTs ? 'Scrobble history is still syncing (0/0 pages) — results may be incomplete.' : '';
+    el.innerHTML = (syncWarn ? `<div id="pm-warn" style="font-size:12px;color:var(--spice-notification,#e8a317)"></div>` : '') +
+      select('Tracks', 'pm-filter', [['all', 'All'], ['notWithin', 'Not played in N days'], ['never', 'Never played'], ['within', 'Played within N days']]) +
+      `<label id="pm-days-row" style="display:none;flex-direction:column;gap:4px">Days<input id="pm-cdays" type="number" min="1" value="${cfg.days}" style="${ctl}"></label>` +
+      select('Sort', 'pm-sort', [['keep', 'Keep order'], ['oldest', 'Least recently played first'], ['newest', 'Most recently played first'], ['count', 'Play count']]) +
+      `<label style="display:flex;flex-direction:column;gap:4px">New playlist name<input id="pm-name" type="text" style="${ctl}"></label>` +
+      `<div id="pm-preview" style="font-size:13px"></div><div><button id="pm-create" class="main-buttons-button main-button-primary">Create playlist</button></div>`;
+    const $ = (id) => el.querySelector('#' + id);
+    if (syncWarn) $('pm-warn').textContent = syncWarn;
+    let nameEdited = false, plan = null;
+    const opts = () => ({ filter: $('pm-filter').value, days: parseInt($('pm-cdays').value, 10), sort: $('pm-sort').value });
+    function update() {
+      const o = opts(), needsDays = o.filter === 'notWithin' || o.filter === 'within';
+      $('pm-days-row').style.display = needsDays ? 'flex' : 'none';
+      try {
+        plan = planCopy(source.tracks, index, o, Date.now() / 1000);
+        if (!nameEdited) $('pm-name').value = copyName(source.name, o);
+        $('pm-preview').textContent = `${plan.matched} of ${plan.total} tracks match` + (plan.skipped ? ` · ${plan.skipped} local files skipped` : '');
+      } catch (e) { plan = null; $('pm-preview').textContent = 'Enter a whole number of days (1 or more)'; }
+      $('pm-create').disabled = !plan || plan.matched === 0 || !$('pm-name').value.trim();
+    }
+    ['pm-filter', 'pm-sort', 'pm-cdays'].forEach((id) => { $(id).oninput = update; $(id).onchange = update; });
+    $('pm-name').oninput = () => { nameEdited = true; update(); };
+    $('pm-create').onclick = async () => {
+      if (!plan || !plan.matched) return;
+      const name = $('pm-name').value.trim(), uris = plan.uris;
+      $('pm-create').disabled = true;
+      try {
+        await createCopy(sourceUri, name, uris);
+        toast(`Played markers: created "${name}" (${uris.length} tracks)`);
+        Spicetify.PopupModal.hide();
+      } catch (e) { log('copy failed', e); toast('Played markers: copy failed (' + (e && e.message || e) + ')', true); $('pm-create').disabled = false; }
+    };
+    update();
+    Spicetify.PopupModal.display({ title: `Copy "${source.name}" by last played`, content: el });
+  }
+  async function startCopy(uris) {
+    const uri = uris && uris[0];
+    if (!uri) return;
+    try { openCopyModal(uri, await loadCopySource(uri)); }
+    catch (e) { log('copy source failed', e); toast('Played markers: could not read playlist (' + (e && e.message || e) + ')', true); }
+  }
+  if (Spicetify.ContextMenu && Spicetify.ContextMenu.Item && Spicetify.PopupModal) {
+    new Spicetify.ContextMenu.Item('Copy by last played…', startCopy, (uris) => !!uris && uris.length === 1 && typeof uris[0] === 'string' && (isLikedUri(uris[0]) || isPlaylistUri(uris[0])), undefined, false).register();
+  } else log('ContextMenu/PopupModal unavailable; "Copy by last played" not registered');
+
   sync();
   refreshJukebox();
   setInterval(sync, 10 * 60 * 1000);
