@@ -1,6 +1,6 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const { normKey, looseKey, parseTrack, mergeTracks, lookup, markerKind, formatTooltip, playerLabel } = require('../played-markers.js');
+const { normKey, looseKey, parseTrack, mergeTracks, lookup, markerKind, formatTooltip, playerLabel, planJukeboxAdd, jukeboxToast, JUKEBOX_DEFAULT_ID } = require('../played-markers.js');
 
 const same = (a, b) => assert.equal(normKey(...a), normKey(...b), `${a} vs ${b}`);
 const differ = (a, b) => assert.notEqual(normKey(...a), normKey(...b), `${a} vs ${b}`);
@@ -99,4 +99,18 @@ test('playerLabel: never, today, 1 day, N days, old date', () => {
   const old = playerLabel({ last: Date.UTC(2025, 2, 12, 12) / 1000, count: 3 }, now);
   assert.equal(old.short, 'played 577 days ago');
   assert.match(old.tooltip, /^Last played 12 Mar 2025 \(577 days ago\) · 3 plays$/);
+});
+
+test('planJukeboxAdd: filters non-tracks, dedups, skips existing', () => {
+  const have = new Set(['spotify:track:b']);
+  const p = planJukeboxAdd(['spotify:track:a', 'spotify:track:b', 'spotify:episode:x', 'spotify:track:a', 42, 'spotify:album:y'], have);
+  assert.deepEqual(p, { toAdd: ['spotify:track:a'], already: ['spotify:track:b'] });
+  assert.deepEqual(planJukeboxAdd(undefined, have), { toAdd: [], already: [] });
+});
+test('jukeboxToast reflects what happened', () => {
+  assert.equal(jukeboxToast({ toAdd: ['a'], already: [] }), 'Added to Mental Jukebox');
+  assert.equal(jukeboxToast({ toAdd: [], already: ['a'] }), 'Already in Mental Jukebox');
+  assert.equal(jukeboxToast({ toAdd: ['a', 'b'], already: ['c'] }), 'Added 2 tracks to Mental Jukebox (1 already there)');
+  assert.equal(jukeboxToast({ toAdd: [], already: [] }), 'No tracks to add');
+  assert.equal(JUKEBOX_DEFAULT_ID, '1mdo4WRTdwQURmqxy0EhxX');
 });
