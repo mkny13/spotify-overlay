@@ -39,6 +39,7 @@ test('looseKey bridges subtitle and apostrophe differences', () => {
   assert.equal(looseKey('Nirvana', "Don't Look Back"), looseKey('Nirvana', 'Dont Look Back'));
 });
 
+const NOW = 1000;
 const raw = (artist, name, uts) => ({ artist: { '#text': artist }, name, date: { uts: String(uts) } });
 
 test('parseTrack skips now-playing and undated', () => {
@@ -49,13 +50,13 @@ test('parseTrack skips now-playing and undated', () => {
 test('mergeTracks counts, keeps latest, is order independent', () => {
   const page1 = [raw('Queen', 'Bohemian Rhapsody - Remastered 2011', 300), raw('Queen', 'Bohemian Rhapsody', 100)];
   const idx = new Map();
-  const r = mergeTracks(idx, [{ artist: { '#text': 'Z' }, name: 'np', '@attr': { nowplaying: 'true' } }, ...page1]);
+  const r = mergeTracks(idx, [{ artist: { '#text': 'Z' }, name: 'np', '@attr': { nowplaying: 'true' } }, ...page1], NOW);
   assert.equal(r.added, 2); assert.equal(r.maxTs, 300);
-  assert.deepEqual(idx.get(normKey('Queen', 'Bohemian Rhapsody')), { last: 300, count: 2 });
-  const rev = new Map(); mergeTracks(rev, [...page1].reverse());
+  assert.deepEqual(idx.get(normKey('Queen', 'Bohemian Rhapsody')), { last: 300, count: 2, recent: [100, 300] });
+  const rev = new Map(); mergeTracks(rev, [...page1].reverse(), NOW);
   assert.deepEqual([...rev], [...idx]);
-  mergeTracks(idx, [raw('Queen', 'Bohemian Rhapsody', 500)]);
-  assert.deepEqual(idx.get(normKey('Queen', 'Bohemian Rhapsody')), { last: 500, count: 3 });
+  mergeTracks(idx, [raw('Queen', 'Bohemian Rhapsody', 500)], NOW);
+  assert.deepEqual(idx.get(normKey('Queen', 'Bohemian Rhapsody')), { last: 500, count: 3, recent: [100, 300, 500] });
 });
 test('lookup falls back to loose key', () => {
   const idx = new Map(); mergeTracks(idx, [raw('Nirvana', 'Dont Look Back', 10)]);
@@ -70,4 +71,21 @@ test('markerKind and tooltip', () => {
   assert.equal(markerKind(null, now, 30), null);
   assert.equal(formatTooltip(e, now), 'Last played 3 Oct 2026 (7 days ago) · 12 plays');
   assert.match(formatTooltip({ last: now, count: 1 }, now), /\(today\) · 1 play$/);
+});
+
+test('mergeTracks prunes timestamps older than the 365-day horizon but keeps the count', () => {
+  const now = 400 * 86400, idx = new Map();
+  mergeTracks(idx, [raw('A', 'B', now - 10), raw('A', 'B', now - 366 * 86400), raw('A', 'B', now - 20)], now);
+  assert.deepEqual(idx.get(normKey('A', 'B')), { last: now - 10, count: 3, recent: [now - 20, now - 10] });
+  mergeTracks(idx, [raw('A', 'B', now + 399 * 86400)], now + 400 * 86400); // later merge prunes what has aged out
+  assert.deepEqual(idx.get(normKey('A', 'B')).recent, [now + 399 * 86400]);
+});
+test('formatTooltip shows plays within the window', () => {
+  const now = Date.UTC(2026, 9, 10, 12) / 1000, d = 86400, last = now - 7 * d;
+  assert.equal(formatTooltip({ last, count: 12, recent: [now - 40 * d, now - 20 * d, now - 10 * d, last] }, now, 30),
+    'Last played 3 Oct 2026 (7 days ago) · 3 plays in last 30 days · 12 total');
+  assert.match(formatTooltip({ last, count: 12, recent: [last] }, now, 30), /· 1 play in last 30 days · 12 total$/);
+  assert.match(formatTooltip({ last, count: 12, recent: [last] }, now, 1), /· 12 plays$/);
+  assert.match(formatTooltip({ last: now - d, count: 5, recent: [now - d] }, now, 1), /· 1 play in last 1 day · 5 total$/);
+  assert.match(formatTooltip({ last, count: 12, recent: [now - 100 * d] }, now, 30), /· 12 plays$/);
 });
