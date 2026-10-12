@@ -318,14 +318,14 @@ if (typeof window !== 'undefined') {
     }
   }
   // ----- Mental Jukebox: playlist membership cache, context-menu add, row badge -----
-  let jukeboxSet = new Set(), jukeboxId = null, jukeboxLoaded = false;
+  let jukeboxSet = new Set(), jukeboxId = null, jukeboxLoaded = false, lastJukeboxRefresh = 0;
   const jukeboxUri = () => 'spotify:playlist:' + cfg.jukebox;
   async function refreshJukebox() {
     const id = cfg.jukebox;
     try {
       const c = await Spicetify.Platform.PlaylistAPI.getContents(jukeboxUri());
       jukeboxSet = new Set((c.items || []).map((i) => i.uri).filter(Boolean));
-      jukeboxId = id; jukeboxLoaded = true; version++; schedule();
+      jukeboxId = id; jukeboxLoaded = true; lastJukeboxRefresh = Date.now(); version++; schedule();
     } catch (e) { log('jukebox refresh failed', e); }
   }
   async function addToJukebox(uris) {
@@ -453,7 +453,17 @@ if (typeof window !== 'undefined') {
   sync();
   refreshJukebox();
   setInterval(sync, 10 * 60 * 1000);
-  setInterval(refreshJukebox, 5 * 60 * 1000);
+  setInterval(refreshJukebox, 30 * 1000);
+  if (typeof document !== 'undefined') {
+    document.addEventListener('visibilitychange', () => {
+      if (document.visibilityState === 'visible') {
+        const now = Date.now();
+        if (now - lastJukeboxRefresh > 10 * 1000) {
+          refreshJukebox();
+        }
+      }
+    });
+  }
   log('ready;', index.size, 'keys');
 })();
 }
