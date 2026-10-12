@@ -6,6 +6,8 @@ Spicetify extension that marks tracks in Spotify tracklists (playlists, albums, 
 - dim dot: played earlier
 - no dot: never scrobbled
 - hover the dot: `Last played 3 Oct 2026 (7 days ago) · 12 plays`
+  - when this exact recording (e.g. one live version) differs from the song overall, two lines:
+    `This recording: played 2× · last 3 Mar 2026` / `Song overall: played 41× · last 9 Oct 2026`. The dot colour follows the song.
 
 Last.fm is never queried per track. On first run the extension downloads your scrobble history (`user.getRecentTracks`, 200/page, 4 parallel, <=5 req/s) into IndexedDB as a compact `normKey(artist,title) -> {last,count}` map. The sync is resumable if Spotify closes mid-way; afterwards only new scrobbles (`from=<last synced>`) are fetched, every ~10 min.
 
