@@ -352,8 +352,11 @@ if (typeof window !== 'undefined') {
       if (uri) addToJukebox([uri]);
     });
   }
+  function resolveCell(row) {
+    return (row.querySelector(TITLE) || row).closest('[role="gridcell"]') || row;
+  }
   function jukeboxBadge(row, info) {
-    const cell = (row.querySelector(TITLE) || row).closest('[role="gridcell"]') || row;
+    const cell = resolveCell(row);
     let b = cell.querySelector(':scope .pm-jukebox-badge');
     if (!jukeboxSet.has(info.uri)) { if (b) b.remove(); return; }
     if (b) return;
@@ -362,7 +365,7 @@ if (typeof window !== 'undefined') {
     if (t && t.parentNode) t.parentNode.insertBefore(b, t.nextSibling); else cell.appendChild(b);
   }
   function decorate(row, info, artist, title) {
-    const cell = (row.querySelector(TITLE) || row).closest('[role="gridcell"]') || row;
+    const cell = resolveCell(row);
     cell.classList.add('pm-host');
     let dot = cell.querySelector(':scope > .pm-dot');
     const entry = lookup(index, artist, title), nowSec = Date.now() / 1000, kind = markerKind(entry, nowSec, cfg.days);
