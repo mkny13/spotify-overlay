@@ -261,9 +261,11 @@ if (typeof window !== 'undefined') {
   const PLAYER_ARTIST = '[data-testid="now-playing-artist-link"], .main-trackInfo-artists a';
   const style = document.createElement('style');
   style.textContent = `
-    .pm-dot{position:absolute;left:-12px;top:50%;width:6px;height:6px;margin-top:-7px;border-radius:50%;z-index:2;box-sizing:content-box;border:4px solid transparent;background-clip:padding-box;}
-    .pm-dot.pm-recent{background-color:var(--spice-button,#1ed760);}
-    .pm-dot.pm-old{background-color:var(--spice-subtext,#a7a7a7);opacity:.45;}
+    .pm-host{position:relative;overflow:visible !important;}
+    .pm-dot{position:absolute;left:-16px;top:50%;width:16px;height:16px;margin-top:-8px;z-index:2;display:flex;align-items:center;justify-content:center;cursor:default;pointer-events:auto;}
+    .pm-dot::before{content:"";box-sizing:border-box;width:8px;height:8px;border-radius:50%;}
+    .pm-dot.pm-recent::before{background-color:var(--spice-button,#1ed760);}
+    .pm-dot.pm-old::before{border:2px solid var(--spice-subtext,#a7a7a7);background:transparent;}
     .pm-player-info{font-size:11px;color:var(--spice-subtext);margin-left:8px;white-space:nowrap;}`;
   document.head.appendChild(style);
 
@@ -300,13 +302,20 @@ if (typeof window !== 'undefined') {
   }
   function decorate(row, info, artist, title) {
     const cell = (row.querySelector(TITLE) || row).closest('[role="gridcell"]') || row;
-    if (getComputedStyle(cell).position === 'static') cell.style.position = 'relative';
+    cell.classList.add('pm-host');
     let dot = cell.querySelector(':scope > .pm-dot');
     const entry = lookup(index, artist, title), nowSec = Date.now() / 1000, kind = markerKind(entry, nowSec, cfg.days);
-    if (!kind) { dot && dot.remove(); return; }
+    if (!kind) { if (dot) { dot._tippy && dot._tippy.destroy(); dot.remove(); } return; }
     if (!dot) { dot = document.createElement('span'); cell.prepend(dot); }
     dot.className = 'pm-dot pm-' + kind;
-    dot.title = formatTooltip(entry, nowSec, cfg.days);
+    setTip(dot, formatTooltip(entry, nowSec, cfg.days));
+  }
+  function setTip(el, text) { // Spicetify.Tippy when available, native title otherwise
+    if (typeof Spicetify.Tippy === 'function') {
+      if (el._tippy) el._tippy.setContent(text);
+      else Spicetify.Tippy(el, { ...(Spicetify.TippyProps || {}), content: text, delay: [100, 0], placement: 'top' });
+      el.removeAttribute('title');
+    } else el.title = text;
   }
   function decoratePlayerBar(artist, title) {
     const bar = document.querySelector(PLAYER_BAR);
