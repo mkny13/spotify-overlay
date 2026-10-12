@@ -117,8 +117,26 @@ function playerLabel(entry, nowSec, days = 0) {
   return { short, tooltip: formatTooltip(entry, nowSec, days) };
 }
 
+const JUKEBOX_DEFAULT_ID = '1mdo4WRTdwQURmqxy0EhxX';
+
+/** Split a selection into tracks to append and tracks to skip. Non-track URIs are dropped; duplicates within the selection collapse. */
+function planJukeboxAdd(uris, existing) {
+  const toAdd = [], already = [], seen = new Set();
+  for (const u of uris || []) {
+    if (typeof u !== 'string' || !u.startsWith('spotify:track:') || seen.has(u)) continue;
+    seen.add(u);
+    (existing && existing.has(u) ? already : toAdd).push(u);
+  }
+  return { toAdd, already };
+}
+
+function jukeboxToast({ toAdd, already }) {
+  if (toAdd.length) return `Added ${toAdd.length === 1 ? '' : toAdd.length + ' tracks '}to Mental Jukebox` + (already.length ? ` (${already.length} already there)` : '');
+  return already.length ? 'Already in Mental Jukebox' : 'No tracks to add';
+}
+
 if (typeof module !== 'undefined') {
-  module.exports = { cleanString, normKey, looseKey, parseTrack, mergeTracks, lookup, markerKind, formatTooltip, daysAgo, playerLabel };
+  module.exports = { JUKEBOX_DEFAULT_ID, planJukeboxAdd, jukeboxToast, cleanString, normKey, looseKey, parseTrack, mergeTracks, lookup, markerKind, formatTooltip, daysAgo, playerLabel };
 }
 
 // ---------------------------------------------------------------------------
@@ -134,6 +152,7 @@ if (typeof window !== 'undefined') {
   const cfg = {
     get user() { return LS.get(PREFIX + 'user') || 'mkny13'; },
     get key() { return LS.get(PREFIX + 'apikey') || ''; },
+    get jukebox() { return (LS.get(PREFIX + 'jukebox') || JUKEBOX_DEFAULT_ID).replace(/^spotify:playlist:/, '').trim() || JUKEBOX_DEFAULT_ID; },
     get days() { const n = parseInt(LS.get(PREFIX + 'days'), 10); return n > 0 ? n : 30; },
     set(k, v) { LS.set(PREFIX + k, String(v)); },
   };
@@ -254,7 +273,7 @@ if (typeof window !== 'undefined') {
         await flush(dirty);
         if (total > 1) await runPages(params, total, Array.from({ length: total - 1 }, (_, i) => i + 2), dirty);
       }
-      version++; schedule();
+      version++; schedule(); refreshJukebox();
     } catch (e) {
       log('sync failed', e);
       toast('Played markers: sync error (' + e.message + ') - will resume', true);
@@ -273,6 +292,7 @@ if (typeof window !== 'undefined') {
     .pm-dot::before{content:"";box-sizing:border-box;width:8px;height:8px;border-radius:50%;}
     .pm-dot.pm-recent::before{background-color:var(--spice-button,#1ed760);}
     .pm-dot.pm-old::before{border:2px solid var(--spice-subtext,#a7a7a7);background:transparent;}
+    .pm-jukebox-badge{display:inline-block;margin-left:6px;padding:0 5px;border-radius:3px;font-size:10px;line-height:14px;background:var(--spice-button,#1ed760);color:var(--spice-main,#000);vertical-align:middle;}
     .pm-player-info{font-size:11px;color:var(--spice-subtext);margin-left:8px;white-space:nowrap;}
     .pm-player-info.pm-never{opacity:.55;font-style:italic;}`;
   document.head.appendChild(style);
@@ -296,6 +316,47 @@ if (typeof window !== 'undefined') {
         (r.tracks || []).forEach((t, j) => t && metaCache.set(batch[j], { artist: t.artists[0].name, title: t.name }));
       } catch (e) { log('track metadata fallback failed', e); }
     }
+  }
+  // ----- Mental Jukebox: playlist membership cache, context-menu add, row badge -----
+  let jukeboxSet = new Set(), jukeboxId = null, jukeboxLoaded = false;
+  const jukeboxUri = () => 'spotify:playlist:' + cfg.jukebox;
+  async function refreshJukebox() {
+    const id = cfg.jukebox;
+    try {
+      const c = await Spicetify.Platform.PlaylistAPI.getContents(jukeboxUri());
+      jukeboxSet = new Set((c.items || []).map((i) => i.uri).filter(Boolean));
+      jukeboxId = id; jukeboxLoaded = true; version++; schedule();
+    } catch (e) { log('jukebox refresh failed', e); }
+  }
+  async function addToJukebox(uris) {
+    try {
+      if (!jukeboxLoaded || jukeboxId !== cfg.jukebox) await refreshJukebox();
+      if (!jukeboxLoaded) return toast('Mental Jukebox: could not read the playlist', true);
+      const plan = planJukeboxAdd(uris, jukeboxSet);
+      if (plan.toAdd.length) {
+        await Spicetify.Platform.PlaylistAPI.add(jukeboxUri(), plan.toAdd, { after: 'end' });
+        plan.toAdd.forEach((u) => jukeboxSet.add(u)); version++; schedule();
+      }
+      toast(jukeboxToast(plan));
+    } catch (e) { log('jukebox add failed', e); toast('Mental Jukebox: add failed (' + (e && e.message || e) + ')', true); }
+  }
+  if (Spicetify.ContextMenu && Spicetify.ContextMenu.Item) {
+    new Spicetify.ContextMenu.Item('Add to Mental Jukebox', (uris) => addToJukebox(uris), (uris) => (uris || []).some((u) => typeof u === 'string' && u.startsWith('spotify:track:')), undefined, false).register();
+  }
+  if (Spicetify.Keyboard && Spicetify.Keyboard.registerShortcut) {
+    Spicetify.Keyboard.registerShortcut({ key: 'j', alt: true }, () => {
+      const uri = Spicetify.Player.data && Spicetify.Player.data.item && Spicetify.Player.data.item.uri;
+      if (uri) addToJukebox([uri]);
+    });
+  }
+  function jukeboxBadge(row, info) {
+    const cell = (row.querySelector(TITLE) || row).closest('[role="gridcell"]') || row;
+    let b = cell.querySelector(':scope .pm-jukebox-badge');
+    if (!jukeboxSet.has(info.uri)) { if (b) b.remove(); return; }
+    if (b) return;
+    b = document.createElement('span'); b.className = 'pm-jukebox-badge'; b.textContent = 'MJ'; setTip(b, 'In Mike\'s Mental Jukebox');
+    const t = cell.querySelector(TITLE);
+    if (t && t.parentNode) t.parentNode.insertBefore(b, t.nextSibling); else cell.appendChild(b);
   }
   function decorate(row, info, artist, title) {
     const cell = (row.querySelector(TITLE) || row).closest('[role="gridcell"]') || row;
@@ -353,6 +414,7 @@ if (typeof window !== 'undefined') {
         const stamp = `${info.uri}|${version}|${index.size}`;
         if (row.dataset.pmStamp === stamp) continue;
         row.dataset.pmStamp = stamp;
+        jukeboxBadge(row, info);
         const title = (row.querySelector(TITLE) || {}).textContent || info.name;
         const artist = (row.querySelector('a[href*="/artist/"]') || {}).textContent;
         if (title && artist) decorate(row, info, artist, title); else todo.push({ row, info });
@@ -375,11 +437,11 @@ if (typeof window !== 'undefined') {
     const el = document.createElement('div');
     el.style.cssText = 'display:flex;flex-direction:column;gap:12px;color:var(--spice-text)';
     const field = (label, id, val, type = 'text') => `<label style="display:flex;flex-direction:column;gap:4px">${label}<input id="${id}" type="${type}" value="${val}" style="padding:6px;border-radius:4px;border:1px solid var(--spice-subtext);background:var(--spice-main);color:var(--spice-text)"></label>`;
-    el.innerHTML = field('Last.fm username', 'pm-user', cfg.user) + field('Last.fm API key', 'pm-key', cfg.key, 'password') + field('Recent = played within N days', 'pm-days', cfg.days, 'number') +
+    el.innerHTML = field('Last.fm username', 'pm-user', cfg.user) + field('Last.fm API key', 'pm-key', cfg.key, 'password') + field('Recent = played within N days', 'pm-days', cfg.days, 'number') + field('Mental Jukebox playlist id', 'pm-jukebox', cfg.jukebox) +
       `<div style="display:flex;gap:8px"><button id="pm-save" class="main-buttons-button main-button-primary">Save</button><button id="pm-reset" class="main-buttons-button main-button-secondary">Resync from scratch</button></div><div id="pm-status" style="font-size:12px;opacity:.7"></div>`;
     const $ = (id) => el.querySelector('#' + id);
     $('pm-status').textContent = `${index.size} keys indexed` + (meta.sync ? ` (full sync ${meta.sync.done.length}/${meta.sync.totalPages} pages)` : '');
-    const save = () => { cfg.set('user', $('pm-user').value.trim() || 'mkny13'); cfg.set('apikey', $('pm-key').value.trim()); cfg.set('days', $('pm-days').value); notified = false; version++; schedule(); };
+    const save = () => { cfg.set('user', $('pm-user').value.trim() || 'mkny13'); cfg.set('apikey', $('pm-key').value.trim()); cfg.set('days', $('pm-days').value); cfg.set('jukebox', $('pm-jukebox').value.trim() || JUKEBOX_DEFAULT_ID); refreshJukebox(); notified = false; version++; schedule(); };
     $('pm-save').onclick = () => { save(); sync(); Spicetify.PopupModal.hide(); };
     $('pm-reset').onclick = async () => { save(); if (syncing) return toast('Played markers: a sync is running, try again shortly', true); await wipe(); version++; schedule(); sync(); Spicetify.PopupModal.hide(); };
     Spicetify.PopupModal.display({ title: 'Played markers settings', content: el });
@@ -387,7 +449,9 @@ if (typeof window !== 'undefined') {
   new Spicetify.Menu.Item('Played markers settings', false, openSettings).register();
 
   sync();
+  refreshJukebox();
   setInterval(sync, 10 * 60 * 1000);
+  setInterval(refreshJukebox, 5 * 60 * 1000);
   log('ready;', index.size, 'keys');
 })();
 }
