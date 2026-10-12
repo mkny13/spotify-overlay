@@ -38,3 +38,7 @@ LASTFM_API_KEY=... node scripts/lastfm-smoke.mjs   # fetch 2 pages, print key co
 - Rows without a visible artist link fall back to a Web API lookup via `Spicetify.CosmosAsync`.
 - Different recordings of the same song (live, remix) are only merged when their titles normalize equal.
 - Dot placement (absolutely positioned left of the title cell) is tuned by CSS at the top of the injected style.
+
+## Copy by last played
+
+Right-click a playlist (or Liked Songs) -> "Copy by last played…". A modal lets you filter (all / not played in N days / never played / played within N days) and sort (keep order / least recently played / most recently played / play count), shows a live preview ("34 of 212 tracks match"), and creates a **new** playlist with an editable name. The source playlist is never modified. It works entirely from the local index, with no Last.fm calls; if the scrobble history is still syncing the modal warns that results may be incomplete but still lets you create. Local files and episodes are skipped.
