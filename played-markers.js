@@ -50,21 +50,34 @@ function parseTrack(t) {
   return { artist, title: t.name, ts };
 }
 
-function bump(index, key, ts) {
-  const e = index.get(key);
-  if (e) { e.count++; if (ts > e.last) e.last = ts; } else index.set(key, { last: ts, count: 1 });
+const RECENT_HORIZON_SEC = 365 * 86400; // covers the largest configurable "recent" window
+
+/** Count a scrobble; `recent` keeps its timestamps (ascending) while they are within the horizon. */
+function bump(index, key, ts, nowSec) {
+  const cutoff = nowSec - RECENT_HORIZON_SEC;
+  let e = index.get(key);
+  if (!e) { e = { last: ts, count: 0, recent: [] }; index.set(key, e); }
+  e.count++;
+  if (ts > e.last) e.last = ts;
+  if (!Array.isArray(e.recent)) e.recent = [];
+  if (ts > cutoff) {
+    let i = e.recent.length;
+    while (i > 0 && e.recent[i - 1] > ts) i--;
+    e.recent.splice(i, 0, ts);
+  }
+  if (e.recent.length && e.recent[0] <= cutoff) e.recent = e.recent.filter((t) => t > cutoff);
 }
 
 /** Merge a page of raw Last.fm tracks into index (Map). Returns {added, maxTs, dirty:Set<key>}. */
-function mergeTracks(index, rawTracks) {
+function mergeTracks(index, rawTracks, nowSec = Date.now() / 1000) {
   let added = 0, maxTs = 0;
   const dirty = new Set();
   for (const raw of rawTracks) {
     const p = parseTrack(raw);
     if (!p) continue;
     const k1 = normKey(p.artist, p.title), k2 = looseKey(p.artist, p.title);
-    bump(index, k1, p.ts); dirty.add(k1);
-    if (k2 !== k1) { bump(index, k2, p.ts); dirty.add(k2); }
+    bump(index, k1, p.ts, nowSec); dirty.add(k1);
+    if (k2 !== k1) { bump(index, k2, p.ts, nowSec); dirty.add(k2); }
     added++;
     if (p.ts > maxTs) maxTs = p.ts;
   }
@@ -85,10 +98,15 @@ function markerKind(entry, nowSec, days) {
   return daysAgo(entry.last, nowSec) <= days ? 'recent' : 'old';
 }
 
-function formatTooltip(entry, nowSec) {
+function formatTooltip(entry, nowSec, days) {
   const d = new Date(entry.last * 1000), n = daysAgo(entry.last, nowSec);
   const ago = n === 0 ? 'today' : n === 1 ? '1 day ago' : `${n} days ago`;
-  return `Last played ${d.getDate()} ${MONTHS[d.getMonth()]} ${d.getFullYear()} (${ago}) · ${entry.count} ${entry.count === 1 ? 'play' : 'plays'}`;
+  const plays = (c) => `${c} ${c === 1 ? 'play' : 'plays'}`;
+  const inWindow = days > 0 && entry.recent ? entry.recent.filter((t) => daysAgo(t, nowSec) <= days).length : 0;
+  const counts = inWindow > 0
+    ? `${plays(inWindow)} in last ${days} ${days === 1 ? 'day' : 'days'} · ${entry.count} total`
+    : plays(entry.count);
+  return `Last played ${d.getDate()} ${MONTHS[d.getMonth()]} ${d.getFullYear()} (${ago}) · ${counts}`;
 }
 
 if (typeof module !== 'undefined') {
@@ -114,10 +132,14 @@ if (typeof window !== 'undefined') {
   const log = (...a) => console.log('[played-markers]', ...a);
   const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
-  // ----- IndexedDB: stores "idx" (key -> {last,count}) and "meta" ({maxTs, sync}) -----
+  // ----- IndexedDB: stores "idx" (key -> {last,count,recent:[ts...]}) and "meta" ({maxTs, sync}) -----
   const db = await new Promise((resolve, reject) => {
-    const r = indexedDB.open('played-markers', 1);
-    r.onupgradeneeded = () => { r.result.createObjectStore('idx'); r.result.createObjectStore('meta'); };
+    const r = indexedDB.open('played-markers', 2);
+    r.onupgradeneeded = (ev) => {
+      const d = r.result;
+      if (ev.oldVersion < 1) { d.createObjectStore('idx'); d.createObjectStore('meta'); }
+      else if (ev.oldVersion < 2) { r.transaction.objectStore('idx').clear(); r.transaction.objectStore('meta').clear(); } // v2 adds entry.recent: wipe, full resync
+    };
     r.onsuccess = () => resolve(r.result);
     r.onerror = () => reject(r.error);
   });
@@ -284,7 +306,7 @@ if (typeof window !== 'undefined') {
     if (!kind) { dot && dot.remove(); return; }
     if (!dot) { dot = document.createElement('span'); cell.prepend(dot); }
     dot.className = 'pm-dot pm-' + kind;
-    dot.title = formatTooltip(entry, nowSec);
+    dot.title = formatTooltip(entry, nowSec, cfg.days);
   }
   function decoratePlayerBar(artist, title) {
     const bar = document.querySelector(PLAYER_BAR);
@@ -299,8 +321,8 @@ if (typeof window !== 'undefined') {
       infoEl.className = 'pm-player-info';
       titleEl.parentNode.insertBefore(infoEl, titleEl.nextSibling);
     }
-    infoEl.textContent = formatTooltip(entry, nowSec);
-    infoEl.title = formatTooltip(entry, nowSec);
+    infoEl.textContent = formatTooltip(entry, nowSec, cfg.days);
+    infoEl.title = formatTooltip(entry, nowSec, cfg.days);
   }
 
   let warned = false, pending = false, playerWarned = false;
