@@ -293,7 +293,7 @@ if (typeof window !== 'undefined') {
     .pm-dot.pm-recent::before{background-color:var(--spice-button,#1ed760);}
     .pm-dot.pm-old::before{border:2px solid var(--spice-subtext,#a7a7a7);background:transparent;}
     .pm-jukebox-badge{display:inline-block;margin-left:6px;padding:0 5px;border-radius:3px;font-size:10px;line-height:14px;background:var(--spice-button,#1ed760);color:var(--spice-main,#000);vertical-align:middle;}
-    .pm-player-info{font-size:11px;color:var(--spice-subtext);margin-left:8px;white-space:nowrap;}
+    .pm-player-info{font-size:11px;color:var(--spice-subtext);margin-left:8px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;max-width:150px;}
     .pm-player-info.pm-never{opacity:.55;font-style:italic;}`;
   document.head.appendChild(style);
 
