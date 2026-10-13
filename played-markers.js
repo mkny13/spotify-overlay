@@ -169,7 +169,7 @@ function combineLast(lfmEntry, streamAgg) {
   const fromExport = streamLast > lfmLast;
   const out = {
     last: fromExport ? streamLast : lfmLast,
-    count: lfmEntry && lfmEntry.count ? lfmEntry.count : streamAgg ? streamAgg.plays : 0,
+    count: lfmEntry?.count ?? streamAgg?.plays ?? 0,
     recent: lfmEntry && Array.isArray(lfmEntry.recent) ? lfmEntry.recent : [],
     source: fromExport ? 'export' : 'lastfm',
     lfmLast: lfmLast || null,

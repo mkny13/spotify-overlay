@@ -291,6 +291,10 @@ test('combineLast: export-only, Last.fm-only, later wins, disagree only beyond a
   assert.equal(SH.combineLast(lfm, { starts: 1, plays: 9, skips: 0, last: 10 }).source, 'lastfm');
   assert.equal(SH.combineLast(lfm, { starts: 1, plays: 1, skips: 0, last: 1000000 + 86400 }).disagree, undefined);
   assert.equal(SH.combineLast(lfm, { starts: 1, plays: 1, skips: 0, last: 1000000 + 86401 }).disagree, true);
+  // count === 0 is valid (falsy but not nullish) and must be preserved
+  const zeroLfm = { last: 1000000, count: 0, recent: [] };
+  assert.equal(SH.combineLast(zeroLfm, { starts: 3, plays: 5, skips: 0, last: 500 }).count, 0);
+  assert.equal(SH.combineLast(zeroLfm, null).count, 0);
 });
 
 test('markerKind / formatTooltip with combined entries', () => {
