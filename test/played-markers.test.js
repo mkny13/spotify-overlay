@@ -235,3 +235,88 @@ test('likedLabel', () => {
   assert.equal(likedLabel(true), 'Remove from Liked Songs');
   assert.equal(likedLabel(false), 'Save to Liked Songs');
 });
+
+// ----- Spotify streaming history import (synthetic fixtures only) -----
+const SH = require('../played-markers.js');
+const U1 = 'spotify:track:AAAAAAAAAAAAAAAAAAAAAA', U2 = 'spotify:track:BBBBBBBBBBBBBBBBBBBBBB';
+const entry = (o) => ({ ts: '2020-01-01T00:00:00Z', ms_played: 200000, spotify_track_uri: U1, skipped: null, reason_end: 'trackdone', ...o });
+
+test('classifyEntry: 30 s boundary and skip rules', () => {
+  assert.equal(SH.classifyEntry(entry({ ms_played: 29999, reason_end: 'endplay' })).play, false);
+  assert.equal(SH.classifyEntry(entry({ ms_played: 30000 })).play, true);
+  assert.equal(SH.classifyEntry(entry({ skipped: true })).skip, true);
+  assert.equal(SH.classifyEntry(entry({ ms_played: 5000, reason_end: 'fwdbtn' })).skip, true);
+  assert.equal(SH.classifyEntry(entry({ ms_played: 30000, reason_end: 'fwdbtn' })).skip, false);
+  const neither = SH.classifyEntry(entry({ ms_played: 1000, reason_end: 'endplay' }));
+  assert.deepEqual([neither.play, neither.skip], [false, false]);
+  assert.equal(SH.classifyEntry(entry({ ts: '2020-01-01T00:00:00Z' })).ts, Date.parse('2020-01-01T00:00:00Z') / 1000);
+});
+
+test('classifyEntry: podcasts, local files, null uri ignored', () => {
+  assert.equal(SH.classifyEntry(entry({ spotify_track_uri: 'spotify:episode:xyz' })), null);
+  assert.equal(SH.classifyEntry(entry({ spotify_track_uri: 'spotify:local:a:b:c:1' })), null);
+  assert.equal(SH.classifyEntry(entry({ spotify_track_uri: null })), null);
+  assert.equal(SH.classifyEntry(null), null);
+});
+
+test('aggregateEntries: across files, dedupe, last only from plays, re-import is not doubled', () => {
+  const f1 = [entry({ ts: '2020-01-01T00:00:00Z' }), entry({ ts: '2020-02-01T00:00:00Z', ms_played: 2000, reason_end: 'fwdbtn' }), entry({ spotify_track_uri: U2 })];
+  const f2 = [entry({ ts: '2020-02-01T00:00:00Z', ms_played: 2000, reason_end: 'fwdbtn' }), entry({ ts: '2020-03-01T00:00:00Z', ms_played: 1000, reason_end: 'fwdbtn' })];
+  const run = () => { const agg = new Map(), seen = new Set(); SH.aggregateEntries(agg, f1, seen); SH.aggregateEntries(agg, f2, seen); return agg; };
+  const a = run().get(U1);
+  assert.deepEqual(a, { starts: 3, plays: 1, skips: 2, msPlayed: 203000, last: Date.parse('2020-01-01T00:00:00Z') / 1000 });
+  assert.deepEqual(run(), run());
+  assert.equal(run().get(U2).starts, 1);
+});
+
+test('isUsuallySkipped boundaries and custom thresholds', () => {
+  assert.equal(SH.isUsuallySkipped({ starts: 4, skips: 4 }), false);
+  assert.equal(SH.isUsuallySkipped({ starts: 5, skips: 3 }), true);
+  assert.equal(SH.isUsuallySkipped({ starts: 100, skips: 59 }), false);
+  assert.equal(SH.isUsuallySkipped({ starts: 100, skips: 60 }), true);
+  assert.equal(SH.isUsuallySkipped({ starts: 2, skips: 1 }, 2, 50), true);
+  assert.equal(SH.isUsuallySkipped(undefined), false);
+});
+
+test('combineLast: export-only, Last.fm-only, later wins, disagree only beyond a day', () => {
+  const lfm = { last: 1000000, count: 4, recent: [1000000] };
+  assert.equal(SH.combineLast(null, null), null);
+  assert.equal(SH.combineLast(null, { starts: 3, plays: 0, skips: 3, msPlayed: 0, last: 0 }), null);
+  const exp = SH.combineLast(null, { starts: 3, plays: 2, skips: 1, msPlayed: 1, last: 500 });
+  assert.deepEqual([exp.last, exp.count, exp.source, exp.lfmLast, exp.streamLast], [500, 2, 'export', null, 500]);
+  const l = SH.combineLast(lfm, null);
+  assert.deepEqual([l.last, l.count, l.source], [1000000, 4, 'lastfm']);
+  assert.equal(SH.combineLast(lfm, { starts: 1, plays: 9, skips: 0, last: 2000000 }).source, 'export');
+  assert.equal(SH.combineLast(lfm, { starts: 1, plays: 9, skips: 0, last: 2000000 }).count, 4);
+  assert.equal(SH.combineLast(lfm, { starts: 1, plays: 9, skips: 0, last: 10 }).source, 'lastfm');
+  assert.equal(SH.combineLast(lfm, { starts: 1, plays: 1, skips: 0, last: 1000000 + 86400 }).disagree, undefined);
+  assert.equal(SH.combineLast(lfm, { starts: 1, plays: 1, skips: 0, last: 1000000 + 86401 }).disagree, true);
+});
+
+test('markerKind / formatTooltip with combined entries', () => {
+  const now = Date.parse('2020-06-01T00:00:00Z') / 1000, last = now - 10 * 86400;
+  const exp = SH.combineLast(null, { starts: 9, plays: 2, skips: 7, msPlayed: 1, last });
+  assert.equal(SH.markerKind(exp, now, 30), 'recent');
+  assert.equal(SH.markerKind(exp, now, 5), 'old');
+  const tip = SH.formatTooltip(exp, now, 30);
+  assert.match(tip, /^Last played .* \(10 days ago\) · 2 plays · Skipped 7 of 9 times$/);
+  assert.doesNotMatch(SH.formatTooltip(exp, now, 30, { minStarts: 10 }), /Skipped/);
+  const lfm = { last: now - 400 * 86400, count: 3, recent: [] };
+  const dis = SH.formatTooltip(SH.combineLast(lfm, { starts: 1, plays: 1, skips: 0, last }), now, 30);
+  assert.match(dis, /Last\.fm .*, export .* \(export is later\)/);
+  assert.doesNotMatch(dis, /Skipped/);
+  // Last.fm only: unchanged output
+  assert.equal(SH.formatTooltip(lfm, now, 30), 'Last played ' + SH.formatTooltip(lfm, now, 30).slice(12));
+  assert.doesNotMatch(SH.formatTooltip(lfm, now, 30), /·.*·.*·/);
+});
+
+test('combineMatch leaves a match alone without an aggregate and fills both levels with one', () => {
+  const m = { recording: null, song: { last: 5, count: 1, recent: [] } };
+  assert.equal(SH.combineMatch(m, undefined), m);
+  const c = SH.combineMatch(m, { starts: 1, plays: 1, skips: 0, last: 9 });
+  assert.equal(c.song.last, 9); assert.equal(c.recording.last, 9);
+});
+
+test('importSummary formats counts and year range', () => {
+  assert.equal(SH.importSummary({ plays: 212431, tracks: 18902, firstYear: 2009, lastYear: 2026 }), 'Imported 212,431 plays across 18,902 tracks, 2009–2026');
+});

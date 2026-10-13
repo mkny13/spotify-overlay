@@ -114,3 +114,12 @@ the owner's live Spotify bundle.
 ## Copy by last played
 
 Right-click a playlist (or Liked Songs) -> "Copy by last played…". A modal lets you filter (all / not played in N days / never played / played within N days) and sort (keep order / least recently played / most recently played / play count), shows a live preview ("34 of 212 tracks match"), and creates a **new** playlist with an editable name. The source playlist is never modified. It works entirely from the local index, with no Last.fm calls; if the scrobble history is still syncing the modal warns that results may be incomplete but still lets you create. Local files and episodes are skipped.
+
+## Import Spotify streaming history (optional)
+
+Last.fm has no skip data and misses any period when scrobbling was off. In the settings modal, choose your Spotify **Extended Streaming History** files (`Streaming_History_Audio_*.json`, several at once) under "Import Spotify streaming history". Import is local only: files are read in the browser, nothing is uploaded, and your data is never committed. Without an import, behaviour is unchanged.
+
+- A **start** is every track entry in the export (podcasts and local files are ignored). A **play** is `ms_played >= 30000`. A **skip** is `skipped: true`, or `reason_end: fwdbtn` with under 30 s played. Identical `(ts, uri)` pairs across overlapping files count once.
+- "Last played" is the later of the Last.fm and export dates, so tracks missing from Last.fm still get a dot. If the two dates differ by more than a day, the tooltip shows both.
+- A track is **usually skipped** (small `⤼` next to the dot, tooltip `Skipped N of M times`) when it has at least "min starts" (default 5) starts and a skip rate of at least "min skip rate %" (default 60).
+- Re-importing replaces the previous import atomically; "Resync from scratch" and a username change leave it alone. Matching is by exact track URI.
