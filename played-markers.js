@@ -180,11 +180,17 @@ function combineLast(lfmEntry, streamAgg) {
   return out;
 }
 
-/** Apply combineLast to both levels of a lookup() result; the export is keyed by URI, so it is recording-level data. */
+/**
+ * Fold the export aggregate into a lookup() result. The export is keyed by URI, so it is recording-level data: it fills
+ * `recording` only. `song` (all versions, Last.fm) is left alone unless it is the same entry as `recording` (exact match
+ * only) or missing, in which case it follows `recording`.
+ */
 function combineMatch(match, streamAgg) {
   const m = asMatch(match);
   if (!streamAgg) return match;
-  return { recording: combineLast(m.recording, streamAgg), song: combineLast(m.song, streamAgg) };
+  const recording = combineLast(m.recording, streamAgg);
+  const song = !m.song || m.song === m.recording ? recording : m.song;
+  return { recording, song };
 }
 
 function importSummary({ plays, tracks, firstYear, lastYear }) {

@@ -310,11 +310,31 @@ test('markerKind / formatTooltip with combined entries', () => {
   assert.doesNotMatch(SH.formatTooltip(lfm, now, 30), /·.*·.*·/);
 });
 
-test('combineMatch leaves a match alone without an aggregate and fills both levels with one', () => {
+test('combineMatch leaves a match alone without an aggregate and fills only the recording level with one', () => {
   const m = { recording: null, song: { last: 5, count: 1, recent: [] } };
   assert.equal(SH.combineMatch(m, undefined), m);
   const c = SH.combineMatch(m, { starts: 1, plays: 1, skips: 0, last: 9 });
-  assert.equal(c.song.last, 9); assert.equal(c.recording.last, 9);
+  assert.equal(c.recording.last, 9);
+  assert.equal(c.song, m.song);
+  // exact-only match (song is the recording entry): both levels carry the export data
+  const e = { last: 5, count: 1, recent: [] };
+  const d = SH.combineMatch({ recording: e, song: e }, { starts: 1, plays: 1, skips: 0, last: 9 });
+  assert.equal(d.song, d.recording); assert.equal(d.song.last, 9);
+  // never scrobbled: export alone still yields a song-level entry
+  assert.equal(SH.combineMatch({ recording: null, song: null }, { starts: 1, plays: 1, skips: 0, last: 9 }).song.last, 9);
+});
+
+test('export data for one recording does not leak to the song level of a loose match', () => {
+  const idx = new Map();
+  mergeTracks(idx, [raw('Nirvana', 'Dont Look Back', 10), raw('Nirvana', 'Dont Look Back', 20)]);
+  const m = lookup(idx, 'Nirvana', "Don't Look Back");
+  assert.equal(m.recording, null); assert.equal(m.song.count, 2);
+  const agg = { starts: 9, plays: 2, skips: 7, msPlayed: 1, last: 9999 };
+  const c = SH.combineMatch(m, agg);
+  assert.equal(c.recording.skips, 7);
+  assert.equal(c.song, m.song);
+  assert.equal(c.song.skips, undefined);
+  assert.equal(c.song.starts, undefined);
 });
 
 test('importSummary formats counts and year range', () => {
