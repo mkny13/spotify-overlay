@@ -41,6 +41,76 @@ LASTFM_API_KEY=... node scripts/lastfm-smoke.mjs   # fetch 2 pages, print key co
 - Dot placement (absolutely positioned left of the title cell) is tuned by CSS at the top of the injected style.
 - Heart placement depends on Spotify's DOM (it anchors on the row's `add-button`, else the last cell's first button).
 
+### DOM selectors and LibraryAPI events: verified vs guessed
+
+Spotify's DOM is not observable from CI (`node --test` only exercises pure logic;
+`scripts/lastfm-smoke.mjs` is not run in CI). The tables below account for every DOM selector,
+CSS theme variable, and LibraryAPI/Spicetify surface the extension relies on. Items the code can
+fail on degrade gracefully: it logs once on first failure and either does nothing or falls back to
+the 60-second re-check interval (see `setInterval` in the Liked-heart event block and `runPages`
+retry in the sync block).
+
+**Verified** (covered by automated or live checks, not CI-only):
+
+| Surface | Status | Verified by |
+|---|---|---|
+| Last.fm `user.getRecentTracks` JSON contract — `body.recenttracks.track[]` entries with `artist['#text']`, `name`, `date.uts`; pagination via `@attr.totalPages` and `@attr.nowplaying` skip; error via `body.error` | verified | `scripts/lastfm-smoke.mjs` (live Last.fm API; needs `LASTFM_API_KEY`, not in CI) |
+| Pure logic — `normKey`, `looseKey`, `exactKey`, `parseTrack`, `mergeTracks`, `lookup`, `markerKind`, `formatTooltip`, `playerLabel`, `planCopy`, `copyName`, `batchUris`, `applyContains`, `toggleLiked`, `likedLabel`, `escapeHtml`, `trackIdsFromUris`, `planJukeboxAdd`, `jukeboxToast` | verified | `node --test` in `test/` (`test/played-markers.test.js`, `test/playlist-copy.test.js`) |
+
+No DOM selector, CSS theme variable, or LibraryAPI/Spicetify event name or shape is verifiable
+from CI; everything below is **guessed** from Spicetify/Spotify conventions and confirmed only in
+the owner's live Spotify bundle.
+
+**DOM selectors** (all guessed):
+
+| Selector | Status | What it finds |
+|---|---|---|
+| `.main-trackList-trackListRow`, `[data-testid="tracklist-row"]` | guessed | Track-list row container (`ROW`) |
+| `[data-testid="internal-track-link"]`, `.main-trackList-rowTitle` | guessed | Track title text (`TITLE`) |
+| `a[href*="/artist/"]` | guessed | Artist text within a row |
+| `[role="gridcell"]` | guessed | Title/action cell container (`resolveCell`, `likedHeart`) |
+| `[data-testid="add-button"]`, `[data-testid="add-to-playlist-button"]`, `.main-addButton-button` | guessed | Add-to-playlist button — heart anchor left of the green check |
+| `button` (first in last `[role="gridcell"]`) | guessed | Heart anchor fallback when no add-button |
+| `[data-testid="now-playing-bar"]`, `.main-player`, `[role="region"][aria-label="Player"]` | guessed | Player bar (`PLAYER_BAR`) |
+| `[data-testid="now-playing-track-link"]`, `.main-trackInfo-trackName a`, `[data-testid="context-item-link-artist"] + * a` | guessed | Currently-playing track title (`PLAYER_TITLE`) |
+| `__reactFiber$<suffix>` (element property) | guessed | React fiber walk to read `uri`/`item.uri` and `dragMetadata.name` |
+| `.main-buttons-button`, `.main-button-primary`, `.main-button-secondary` | guessed | Settings / copy-modal buttons |
+
+**CSS theme variables** (all guessed):
+
+| Variable | Status | Used for |
+|---|---|---|
+| `--spice-button` | guessed | Dot colour, heart colour, jukebox badge bg, copy warning |
+| `--spice-subtext` | guessed | Dim dot border, heart icon colour, input/label text, player info |
+| `--spice-main` | guessed | Modal background, badge background |
+| `--spice-text` | guessed | Modal and label text |
+| `--spice-notification` | guessed | Copy-modal warning text colour |
+
+**LibraryAPI / Spicetify surfaces** (all guessed):
+
+| API | Call | Status | Shape |
+|---|---|---|---|
+| `LibraryAPI.contains(uris)` | `LIB.contains(...batch)` | guessed | `boolean[]` (one per uri) |
+| `LibraryAPI.add({ uris })` | `LIB.add({ uris: [uri] })` | guessed | Promise; optimistic toggle |
+| `LibraryAPI.remove({ uris })` | `LIB.remove({ uris: [uri] })` | guessed | Promise; optimistic toggle |
+| `LibraryAPI.getTracks({ limit, offset })` | `LibraryAPI.getTracks(...)` | guessed | `{ items: [{ uri, artists[0].name, name }], totalLength }` |
+| `LibraryAPI.getEvents()` + `addListener` | Subscribed to `operation_complete`, `update` | guessed | Event emitter; refetches liked state on fire |
+| `PlaylistAPI.getContents(uri)` | `P.getContents(uri)` | guessed | `{ items: [{ uri }] }` |
+| `PlaylistAPI.getMetadata(uri)` | `P.getMetadata(uri)` | guessed | `{ name }` |
+| `PlaylistAPI.add(uri, tracks, opts)` | `P.add(uri, uris, { after: 'end' })` | guessed | Promise |
+| `RootlistAPI.createPlaylist(name, opts)` | `RootlistAPI.createPlaylist(name, { before: 'start' })` | guessed | Playlist URI |
+| `CosmosAsync.get(url)` | `CosmosAsync.get('https://api.spotify.com/v1/tracks?ids=...')` | guessed | `{ tracks: [{ name, artists[0].name }] }` |
+| `Player.addEventListener('songchange')` | `Player.addEventListener('songchange', capturePlayerEntry)` | guessed | Fires on track change |
+| `Player.data.item` | Read `item.uri`, `item.name`, `item.artists[0].name` | guessed | `{ uri, name, artists[0].name }` |
+| `Tippy` / `TippyProps` | `Spicetify.Tippy(el, { …TippyProps, content, delay, placement })` | guessed | Tippy.js instance; `el._tippy` |
+| `PopupModal.display({ title, content })` | `Spicetify.PopupModal.display(...)` | guessed | Opens a modal |
+| `PopupModal.hide()` | `Spicetify.PopupModal.hide()` | guessed | Closes the modal |
+| `Menu.Item(name, action)` | `new Spicetify.Menu.Item(...)` | guessed | Profile-menu item |
+| `ContextMenu.Item(name, action, predicate)` | `new Spicetify.ContextMenu.Item(...)` | guessed | Right-click menu item |
+| `Keyboard.registerShortcut(opts, handler)` | `Spicetify.Keyboard.registerShortcut({ key, alt }, …)` | guessed | Global shortcut |
+| `LocalStorage.get/set(key)` | `Spicetify.LocalStorage` with `played-markers:` prefix | guessed | String store; keys: `user`, `apikey`, `days`, `jukebox` |
+| `showNotification(msg, isError)` | `Spicetify.showNotification(m, !!err)` | guessed | Toast notification |
+
 ## Copy by last played
 
 Right-click a playlist (or Liked Songs) -> "Copy by last played…". A modal lets you filter (all / not played in N days / never played / played within N days) and sort (keep order / least recently played / most recently played / play count), shows a live preview ("34 of 212 tracks match"), and creates a **new** playlist with an editable name. The source playlist is never modified. It works entirely from the local index, with no Last.fm calls; if the scrobble history is still syncing the modal warns that results may be incomplete but still lets you create. Local files and episodes are skipped.
