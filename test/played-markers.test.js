@@ -208,3 +208,30 @@ test('trackIdsFromUris: keeps only well-formed track URIs', () => {
   assert.deepEqual(trackIdsFromUris([null, 5, `spotify:track:${id}`, 'x']), [id]);
   assert.deepEqual(trackIdsFromUris(undefined), []);
 });
+
+const { batchUris, applyContains, toggleLiked, likedLabel } = require('../played-markers.js');
+
+test('batchUris dedupes, skips cached and chunks', () => {
+  const cache = new Map([['c', true]]);
+  assert.deepEqual(batchUris(['a', 'b', 'a', 'c', 'd'], 2, cache), [['a', 'b'], ['d']]);
+  assert.deepEqual(batchUris([], 2), []);
+});
+test('applyContains writes booleans and ignores short/missing results', () => {
+  const m = new Map();
+  applyContains(m, ['a', 'b', 'c'], [true, false]);
+  assert.deepEqual([...m], [['a', true], ['b', false]]);
+  applyContains(m, ['c'], undefined);
+  assert.equal(m.has('c'), false);
+});
+test('toggleLiked flips optimistically and rolls back', () => {
+  const m = new Map([['a', false]]);
+  const t = toggleLiked(m, 'a');
+  assert.equal(t.next, true); assert.equal(m.get('a'), true);
+  t.rollback(); assert.equal(m.get('a'), false);
+  const u = toggleLiked(m, 'z'); assert.equal(u.next, true);
+  u.rollback(); assert.equal(m.has('z'), false);
+});
+test('likedLabel', () => {
+  assert.equal(likedLabel(true), 'Remove from Liked Songs');
+  assert.equal(likedLabel(false), 'Save to Liked Songs');
+});

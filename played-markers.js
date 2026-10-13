@@ -237,8 +237,27 @@ function copyName(sourceName, opts) {
   return `${sourceName} (${label}${suffix})`;
 }
 
+// ----- Liked Songs heart: pure helpers -----
+function batchUris(uris, size = 50, cache = new Map()) { // dedupe, skip cached, chunk
+  const seen = new Set(), todo = [];
+  for (const u of uris || []) { if (typeof u === 'string' && !seen.has(u) && !cache.has(u)) { seen.add(u); todo.push(u); } }
+  const out = [];
+  for (let i = 0; i < todo.length; i += size) out.push(todo.slice(i, i + size));
+  return out;
+}
+function applyContains(cache, uris, results) { // short/missing results leave the URI uncached
+  (uris || []).forEach((u, i) => { if (results && typeof results[i] === 'boolean') cache.set(u, results[i]); });
+  return cache;
+}
+function toggleLiked(cache, uri) { // optimistic flip; rollback restores the previous state
+  const prev = cache.get(uri), next = !prev;
+  cache.set(uri, next);
+  return { next, rollback: () => { if (prev === undefined) cache.delete(uri); else cache.set(uri, prev); } };
+}
+const likedLabel = (liked) => liked ? 'Remove from Liked Songs' : 'Save to Liked Songs';
+
 if (typeof module !== 'undefined') {
-  module.exports = { escapeHtml, trackIdsFromUris, planCopy, copyName, JUKEBOX_DEFAULT_ID, planJukeboxAdd, jukeboxToast, cleanString, normKey, looseKey, exactKey, parseTrack, mergeTracks, lookup, markerKind, formatTooltip, daysAgo, playerLabel };
+  module.exports = { batchUris, applyContains, toggleLiked, likedLabel, escapeHtml, trackIdsFromUris, planCopy, copyName, JUKEBOX_DEFAULT_ID, planJukeboxAdd, jukeboxToast, cleanString, normKey, looseKey, exactKey, parseTrack, mergeTracks, lookup, markerKind, formatTooltip, daysAgo, playerLabel };
 }
 
 // ---------------------------------------------------------------------------
@@ -394,6 +413,11 @@ if (typeof window !== 'undefined') {
     .pm-dot::before{content:"";box-sizing:border-box;width:8px;height:8px;border-radius:50%;}
     .pm-dot.pm-recent::before{background-color:var(--spice-button,#1ed760);}
     .pm-dot.pm-old::before{border:2px solid var(--spice-subtext,#a7a7a7);background:transparent;}
+    .pm-heart{background:none;border:0;padding:0;margin:0 8px 0 0;width:14px;height:14px;flex:none;display:inline-flex;align-items:center;justify-content:center;cursor:pointer;color:var(--spice-subtext,#a7a7a7);}
+    .pm-heart svg{width:14px;height:14px;fill:currentColor;}
+    .pm-heart.pm-liked{color:var(--spice-button,#1ed760);}
+    .pm-heart:not(.pm-liked){visibility:hidden;}
+    ${ROW.split(',').map((r) => r.trim() + ':hover .pm-heart').join(',')}{visibility:visible !important;}
     .pm-jukebox-badge{display:inline-block;margin-left:6px;padding:0 5px;border-radius:3px;font-size:10px;line-height:14px;background:var(--spice-button,#1ed760);color:var(--spice-main,#000);vertical-align:middle;}
     .pm-player-info{font-size:11px;color:var(--spice-subtext);margin-left:8px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;max-width:150px;}
     .pm-player-info.pm-never{opacity:.55;font-style:italic;}`;
@@ -513,19 +537,74 @@ if (typeof window !== 'undefined') {
     infoEl.title = playerLabelCur.tooltip;
   }
 
+  // ----- Liked Songs heart (state from LibraryAPI.contains, cached per URI) -----
+  const LIB = Spicetify.Platform && Spicetify.Platform.LibraryAPI;
+  const likedCache = new Map();
+  let likedWarned = false;
+  async function fetchLiked(uris) {
+    if (!LIB || !LIB.contains) { if (!likedWarned) { likedWarned = true; log('LibraryAPI.contains unavailable; Liked hearts disabled'); } return; }
+    for (const batch of batchUris(uris, 50, likedCache)) {
+      try { applyContains(likedCache, batch, await LIB.contains(...batch)); }
+      catch (e) { log('liked check failed', e); }
+    }
+  }
+  function renderHeart(btn, liked) {
+    btn.classList.toggle('pm-liked', liked);
+    btn.innerHTML = `<svg viewBox="0 0 24 24" aria-hidden="true"><path d="${liked ? 'M12 21s-7.5-4.6-9.6-9.3C.9 8.4 2.7 4 6.6 4c2 0 3.5 1.1 5.4 3 1.9-1.9 3.4-3 5.4-3 3.9 0 5.7 4.4 4.2 7.7C19.5 16.4 12 21 12 21z' : 'M12 20.2 4 12.6C1.9 10.5 2 6.6 4.7 5.2c2-1 4.2-.3 5.8 1.3L12 8l1.5-1.5c1.6-1.6 3.8-2.3 5.8-1.3 2.7 1.4 2.8 5.3.7 7.4zM12 18l6.6-6.4c1.3-1.4 1.1-3.5-.4-4.3-1.3-.7-2.7-.2-3.7.9L12 10.7 9.5 8.2C8.5 7.1 7.1 6.6 5.8 7.3c-1.5.8-1.7 2.9-.4 4.3z'}"/></svg>`;
+    const label = likedLabel(liked);
+    btn.setAttribute('aria-label', label); btn.title = label;
+  }
+  async function onHeartClick(uri, btn) {
+    const t = toggleLiked(likedCache, uri);
+    renderHeart(btn, t.next);
+    try {
+      if (t.next) await LIB.add({ uris: [uri] }); else await LIB.remove({ uris: [uri] });
+      toast(t.next ? 'Added to Liked Songs' : 'Removed from Liked Songs');
+    } catch (e) {
+      log('liked toggle failed', e); t.rollback(); renderHeart(btn, !t.next);
+      toast('Could not update Liked Songs (' + (e && e.message || e) + ')', true);
+    }
+    version++; schedule();
+  }
+  function likedHeart(row, info) {
+    const add = row.querySelector('[data-testid="add-button"], [data-testid="add-to-playlist-button"], .main-addButton-button');
+    let btn = row.querySelector('.pm-heart');
+    const liked = likedCache.get(info.uri);
+    if (liked === undefined || !LIB || !LIB.add) { if (btn) btn.remove(); return; }
+    const anchor = add || (() => { const cells = row.querySelectorAll('[role="gridcell"]'); const last = cells[cells.length - 1]; return last && last.querySelector('button'); })();
+    if (!anchor || !anchor.parentNode) { if (btn) btn.remove(); return; }
+    if (!btn) {
+      btn = document.createElement('button'); btn.type = 'button'; btn.className = 'pm-heart';
+      const stop = (e) => { e.stopPropagation(); e.preventDefault(); };
+      btn.addEventListener('dblclick', stop);
+      btn.addEventListener('click', (e) => { stop(e); onHeartClick(btn._uri, btn); });
+    }
+    btn._uri = info.uri;
+    if (btn.nextSibling !== anchor) anchor.parentNode.insertBefore(btn, anchor);
+    renderHeart(btn, liked);
+  }
+  try {
+    const ev = LIB && LIB.getEvents && LIB.getEvents();
+    if (ev && ev.addListener) ['operation_complete', 'update'].forEach((t) => ev.addListener(t, () => { likedCache.clear(); version++; schedule(); }));
+  } catch (e) { log('library events unavailable', e); }
+  setInterval(() => { likedCache.clear(); version++; schedule(); }, 60 * 1000); // fallback re-check
+
   let warned = false, pending = false, playerWarned = false;
   async function scan() {
     pending = false;
     try {
       const rows = [...document.querySelectorAll(ROW)].filter((r) => !r.parentElement.closest(ROW));
       const todo = [];
+      const infos = rows.map(fiberInfo);
+      await fetchLiked(infos.filter(Boolean).map((i) => i.uri));
       for (const row of rows) {
         const info = fiberInfo(row);
         if (!info) continue;
-        const stamp = `${info.uri}|${version}|${index.size}`;
+        const stamp = `${info.uri}|${version}|${index.size}|${likedCache.get(info.uri)}`;
         if (row.dataset.pmStamp === stamp) continue;
         row.dataset.pmStamp = stamp;
         jukeboxBadge(row, info);
+        likedHeart(row, info);
         const title = (row.querySelector(TITLE) || {}).textContent || info.name;
         const artist = (row.querySelector('a[href*="/artist/"]') || {}).textContent;
         if (title && artist) decorate(row, info, artist, title); else todo.push({ row, info });
