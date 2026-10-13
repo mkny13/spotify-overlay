@@ -157,6 +157,21 @@ function playerLabel(match, nowSec, days = 0) {
   return { short, tooltip: formatTooltip(match, nowSec, days) };
 }
 
+/** Escape a value for interpolation into an HTML template (text or double/single-quoted attribute). */
+function escapeHtml(s) {
+  return String(s == null ? '' : s).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c]);
+}
+
+/** Track IDs for URIs shaped exactly spotify:track:<22 base62>; anything else (episodes, local files, injected text) is dropped. Order is preserved. */
+function trackIdsFromUris(uris) {
+  const ids = [];
+  for (const u of uris || []) {
+    const m = typeof u === 'string' && /^spotify:track:([A-Za-z0-9]{22})$/.exec(u);
+    if (m) ids.push(m[1]);
+  }
+  return ids;
+}
+
 const JUKEBOX_DEFAULT_ID = '1mdo4WRTdwQURmqxy0EhxX';
 
 /** Split a selection into tracks to append and tracks to skip. Non-track URIs are dropped; duplicates within the selection collapse. */
@@ -223,7 +238,7 @@ function copyName(sourceName, opts) {
 }
 
 if (typeof module !== 'undefined') {
-  module.exports = { planCopy, copyName, JUKEBOX_DEFAULT_ID, planJukeboxAdd, jukeboxToast, cleanString, normKey, looseKey, exactKey, parseTrack, mergeTracks, lookup, markerKind, formatTooltip, daysAgo, playerLabel };
+  module.exports = { escapeHtml, trackIdsFromUris, planCopy, copyName, JUKEBOX_DEFAULT_ID, planJukeboxAdd, jukeboxToast, cleanString, normKey, looseKey, exactKey, parseTrack, mergeTracks, lookup, markerKind, formatTooltip, daysAgo, playerLabel };
 }
 
 // ---------------------------------------------------------------------------
@@ -395,11 +410,11 @@ if (typeof window !== 'undefined') {
     return null;
   }
   async function resolveMeta(uris) { // fallback when the row doesn't show artist/title
-    const need = uris.filter((u) => !metaCache.has(u));
+    const need = uris.filter((u) => !metaCache.has(u) && trackIdsFromUris([u]).length);
     for (let i = 0; i < need.length; i += 50) {
       const batch = need.slice(i, i + 50);
       try {
-        const r = await Spicetify.CosmosAsync.get('https://api.spotify.com/v1/tracks?ids=' + batch.map((u) => u.split(':')[2]).join(','));
+        const r = await Spicetify.CosmosAsync.get('https://api.spotify.com/v1/tracks?ids=' + trackIdsFromUris(batch).join(','));
         (r.tracks || []).forEach((t, j) => t && metaCache.set(batch[j], { artist: t.artists[0].name, title: t.name }));
       } catch (e) { log('track metadata fallback failed', e); }
     }
@@ -534,7 +549,7 @@ if (typeof window !== 'undefined') {
   function openSettings() {
     const el = document.createElement('div');
     el.style.cssText = 'display:flex;flex-direction:column;gap:12px;color:var(--spice-text)';
-    const field = (label, id, val, type = 'text') => `<label style="display:flex;flex-direction:column;gap:4px">${label}<input id="${id}" type="${type}" value="${val}" style="padding:6px;border-radius:4px;border:1px solid var(--spice-subtext);background:var(--spice-main);color:var(--spice-text)"></label>`;
+    const field = (label, id, val, type = 'text') => `<label style="display:flex;flex-direction:column;gap:4px">${escapeHtml(label)}<input id="${escapeHtml(id)}" type="${escapeHtml(type)}" value="${escapeHtml(val)}" style="padding:6px;border-radius:4px;border:1px solid var(--spice-subtext);background:var(--spice-main);color:var(--spice-text)"></label>`;
     el.innerHTML = field('Last.fm username', 'pm-user', cfg.user) + field('Last.fm API key', 'pm-key', cfg.key, 'password') + field('Recent = played within N days', 'pm-days', cfg.days, 'number') + field('Mental Jukebox playlist id', 'pm-jukebox', cfg.jukebox) +
       `<div style="display:flex;gap:8px"><button id="pm-save" class="main-buttons-button main-button-primary">Save</button><button id="pm-reset" class="main-buttons-button main-button-secondary">Resync from scratch</button></div><div id="pm-status" style="font-size:12px;opacity:.7"></div>`;
     const $ = (id) => el.querySelector('#' + id);
@@ -580,7 +595,7 @@ if (typeof window !== 'undefined') {
       : !meta.maxTs ? 'Scrobble history is still syncing (0/0 pages) — results may be incomplete.' : '';
     el.innerHTML = (syncWarn ? `<div id="pm-warn" style="font-size:12px;color:var(--spice-notification,#e8a317)"></div>` : '') +
       select('Tracks', 'pm-filter', [['all', 'All'], ['notWithin', 'Not played in N days'], ['never', 'Never played'], ['within', 'Played within N days']]) +
-      `<label id="pm-days-row" style="display:none;flex-direction:column;gap:4px">Days<input id="pm-cdays" type="number" min="1" value="${cfg.days}" style="${ctl}"></label>` +
+      `<label id="pm-days-row" style="display:none;flex-direction:column;gap:4px">Days<input id="pm-cdays" type="number" min="1" value="${escapeHtml(cfg.days)}" style="${ctl}"></label>` +
       select('Sort', 'pm-sort', [['keep', 'Keep order'], ['oldest', 'Least recently played first'], ['newest', 'Most recently played first'], ['count', 'Play count']]) +
       `<label style="display:flex;flex-direction:column;gap:4px">New playlist name<input id="pm-name" type="text" style="${ctl}"></label>` +
       `<div id="pm-preview" style="font-size:13px"></div><div><button id="pm-create" class="main-buttons-button main-button-primary">Create playlist</button></div>`;
