@@ -319,6 +319,9 @@ if (typeof window !== 'undefined') {
   }
 
   // ----- Last.fm client: <=5 req/s, retry on rate limit / 5xx / network -----
+  // The API key is sent as a query parameter because Last.fm's API requires it (https://www.last.fm/api).
+  // This is an accepted risk: the request is over HTTPS, the key is user-provided and stored in LocalStorage,
+  // and Last.fm does not support header-based authentication for this endpoint.
   let nextSlot = 0;
   async function lfm(params) {
     const url = 'https://ws.audioscrobbler.com/2.0/?' + new URLSearchParams({ method: 'user.getrecenttracks', user: cfg.user, api_key: cfg.key, format: 'json', limit: '200', ...params });
