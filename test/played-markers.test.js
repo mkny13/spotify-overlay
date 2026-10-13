@@ -183,3 +183,28 @@ test('dot colour follows the song-level entry, not the recording', () => {
   assert.equal(label.short, 'played 1 day ago');
   assert.match(label.tooltip, /^This recording: played 1× · last 3 Mar 2026\nSong overall: played 2× · last /);
 });
+
+const { escapeHtml, trackIdsFromUris } = require('../played-markers.js');
+
+test('escapeHtml: escapes all five characters', () => {
+  assert.equal(escapeHtml(`&<>"'`), '&amp;&lt;&gt;&quot;&#39;');
+  assert.equal(escapeHtml('a" onfocus="x'), 'a&quot; onfocus=&quot;x');
+});
+
+test('escapeHtml: non-string and empty input', () => {
+  assert.equal(escapeHtml(''), '');
+  assert.equal(escapeHtml(null), '');
+  assert.equal(escapeHtml(undefined), '');
+  assert.equal(escapeHtml(30), '30');
+});
+
+test('trackIdsFromUris: keeps only well-formed track URIs', () => {
+  const id = '4uLU6hMCjMI75M1A2tKUQC';
+  assert.deepEqual(trackIdsFromUris([`spotify:track:${id}`]), [id]);
+  assert.deepEqual(trackIdsFromUris([`spotify:episode:${id}`]), []);
+  assert.deepEqual(trackIdsFromUris(['spotify:local:Artist:Album:Title:123']), []);
+  assert.deepEqual(trackIdsFromUris([`spotify:track:${id},evil`, `spotify:track:${id}&x=1`, `spotify:track:${id}?a=b`]), []);
+  assert.deepEqual(trackIdsFromUris(['spotify:track:short', `spotify:track:${id}X`]), []);
+  assert.deepEqual(trackIdsFromUris([null, 5, `spotify:track:${id}`, 'x']), [id]);
+  assert.deepEqual(trackIdsFromUris(undefined), []);
+});
