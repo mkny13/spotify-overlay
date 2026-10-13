@@ -118,6 +118,81 @@ function asMatch(m) {
   return { recording: m || null, song: m || null };
 }
 
+// ----- Spotify Extended Streaming History import: pure helpers -----
+const PLAY_MS = 30000; // Spotify counts a stream (and we count a play) from 30 s
+const DEFAULT_SKIP_MIN_STARTS = 5, DEFAULT_SKIP_MIN_RATE = 60;
+
+/** One export entry -> {uri, ts, msPlayed, play, skip}, or null for podcasts, local files and undated entries. */
+function classifyEntry(e) {
+  const uri = e && e.spotify_track_uri;
+  if (typeof uri !== 'string' || !uri.startsWith('spotify:track:')) return null;
+  const ts = Date.parse(e.ts) / 1000;
+  if (!Number.isFinite(ts)) return null;
+  const msPlayed = Number.isFinite(e.ms_played) && e.ms_played > 0 ? e.ms_played : 0;
+  return { uri, ts, msPlayed, play: msPlayed >= PLAY_MS, skip: e.skipped === true || (e.reason_end === 'fwdbtn' && msPlayed < PLAY_MS) };
+}
+
+/**
+ * Fold export entries into agg (Map uri -> {starts, plays, skips, msPlayed, last}). `seen` is a Set owned by the caller
+ * that dedupes identical (ts, uri) pairs across overlapping files. Returns {added, plays, firstTs, lastTs} for this call.
+ */
+function aggregateEntries(agg, entries, seen = new Set()) {
+  let added = 0, plays = 0, firstTs = 0, lastTs = 0;
+  for (const e of entries) {
+    const c = classifyEntry(e);
+    if (!c) continue;
+    const id = c.ts + '|' + c.uri;
+    if (seen.has(id)) continue;
+    seen.add(id);
+    let a = agg.get(c.uri);
+    if (!a) { a = { starts: 0, plays: 0, skips: 0, msPlayed: 0, last: 0 }; agg.set(c.uri, a); }
+    a.starts++; a.msPlayed += c.msPlayed;
+    if (c.play) { a.plays++; plays++; if (c.ts > a.last) a.last = c.ts; }
+    if (c.skip) a.skips++;
+    added++;
+    if (!firstTs || c.ts < firstTs) firstTs = c.ts;
+    if (c.ts > lastTs) lastTs = c.ts;
+  }
+  return { added, plays, firstTs, lastTs };
+}
+
+function isUsuallySkipped(a, minStarts = DEFAULT_SKIP_MIN_STARTS, minRatePct = DEFAULT_SKIP_MIN_RATE) {
+  return !!a && a.starts >= minStarts && a.skips / a.starts * 100 >= minRatePct;
+}
+
+const skipText = (a) => `Skipped ${a.skips} of ${a.starts} times`;
+
+/** Last.fm entry + export aggregate -> combined entry, or null when neither has a date. Either side may be missing. */
+function combineLast(lfmEntry, streamAgg) {
+  const lfmLast = lfmEntry && lfmEntry.last || 0, streamLast = streamAgg && streamAgg.last || 0;
+  if (!lfmLast && !streamLast) return null;
+  const fromExport = streamLast > lfmLast;
+  const out = {
+    last: fromExport ? streamLast : lfmLast,
+    count: lfmEntry && lfmEntry.count ? lfmEntry.count : streamAgg ? streamAgg.plays : 0,
+    recent: lfmEntry && Array.isArray(lfmEntry.recent) ? lfmEntry.recent : [],
+    source: fromExport ? 'export' : 'lastfm',
+    lfmLast: lfmLast || null,
+    streamLast: streamLast || null,
+  };
+  if (lfmLast && streamLast && Math.abs(lfmLast - streamLast) > 86400) out.disagree = true;
+  if (streamAgg) { out.starts = streamAgg.starts; out.skips = streamAgg.skips; }
+  return out;
+}
+
+/** Apply combineLast to both levels of a lookup() result; the export is keyed by URI, so it is recording-level data. */
+function combineMatch(match, streamAgg) {
+  const m = asMatch(match);
+  if (!streamAgg) return match;
+  return { recording: combineLast(m.recording, streamAgg), song: combineLast(m.song, streamAgg) };
+}
+
+function importSummary({ plays, tracks, firstYear, lastYear }) {
+  const n = (x) => Number(x).toLocaleString('en-US');
+  const range = !firstYear ? '' : firstYear === lastYear ? `, ${firstYear}` : `, ${firstYear}\u2013${lastYear}`;
+  return `Imported ${n(plays)} plays across ${n(tracks)} tracks${range}`;
+}
+
 const MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
 
 function daysAgo(last, nowSec) { return Math.max(0, Math.floor((nowSec - last) / 86400)); }
@@ -132,7 +207,16 @@ function markerKind(match, nowSec, days) {
 function fmtDate(ts) { const d = new Date(ts * 1000); return `${d.getDate()} ${MONTHS[d.getMonth()]} ${d.getFullYear()}`; }
 
 /** One line when recording and song agree (studio track, single version); two lines ("\n") when they differ. */
-function formatTooltip(match, nowSec, days) {
+function formatTooltip(match, nowSec, days, skipOpts = {}) {
+  const base = baseTooltip(match, nowSec, days);
+  const entry = asMatch(match).song;
+  let extra = '';
+  if (entry && entry.disagree) extra += ` · Last.fm ${fmtDate(entry.lfmLast)}, export ${fmtDate(entry.streamLast)} (${entry.source === 'export' ? 'export' : 'Last.fm'} is later)`;
+  if (entry && entry.starts && isUsuallySkipped(entry, skipOpts.minStarts, skipOpts.minRate)) extra += ` · ${skipText(entry)}`;
+  return base + extra;
+}
+
+function baseTooltip(match, nowSec, days) {
   const { recording, song: entry } = asMatch(match);
   if (recording !== entry && !(recording && recording.count === entry.count && recording.last === entry.last)) {
     const level = (e) => e ? `played ${e.count}× · last ${fmtDate(e.last)}` : 'never played';
@@ -149,12 +233,12 @@ function formatTooltip(match, nowSec, days) {
 }
 
 /** Player-bar label: short visible text (song level) plus the full tooltip. No song entry means never scrobbled. */
-function playerLabel(match, nowSec, days = 0) {
+function playerLabel(match, nowSec, days = 0, skipOpts = {}) {
   const entry = asMatch(match).song;
   if (!entry) return { short: 'never played', tooltip: 'Never played' };
   const n = daysAgo(entry.last, nowSec);
   const short = n === 0 ? 'played today' : n === 1 ? 'played 1 day ago' : `played ${n} days ago`;
-  return { short, tooltip: formatTooltip(match, nowSec, days) };
+  return { short, tooltip: formatTooltip(match, nowSec, days, skipOpts) };
 }
 
 /** Escape a value for interpolation into an HTML template (text or double/single-quoted attribute). */
@@ -257,7 +341,7 @@ function toggleLiked(cache, uri) { // optimistic flip; rollback restores the pre
 const likedLabel = (liked) => liked ? 'Remove from Liked Songs' : 'Save to Liked Songs';
 
 if (typeof module !== 'undefined') {
-  module.exports = { batchUris, applyContains, toggleLiked, likedLabel, escapeHtml, trackIdsFromUris, planCopy, copyName, JUKEBOX_DEFAULT_ID, planJukeboxAdd, jukeboxToast, cleanString, normKey, looseKey, exactKey, parseTrack, mergeTracks, lookup, markerKind, formatTooltip, daysAgo, playerLabel };
+  module.exports = { batchUris, applyContains, toggleLiked, likedLabel, escapeHtml, trackIdsFromUris, planCopy, copyName, JUKEBOX_DEFAULT_ID, planJukeboxAdd, jukeboxToast, cleanString, normKey, looseKey, exactKey, parseTrack, mergeTracks, lookup, markerKind, formatTooltip, daysAgo, playerLabel, classifyEntry, aggregateEntries, isUsuallySkipped, combineLast, combineMatch, importSummary, skipText };
 }
 
 // ---------------------------------------------------------------------------
@@ -274,19 +358,24 @@ if (typeof window !== 'undefined') {
     get user() { return LS.get(PREFIX + 'user') || 'mkny13'; },
     get key() { return LS.get(PREFIX + 'apikey') || ''; },
     get jukebox() { return (LS.get(PREFIX + 'jukebox') || JUKEBOX_DEFAULT_ID).replace(/^spotify:playlist:/, '').trim() || JUKEBOX_DEFAULT_ID; },
+    get skipMinStarts() { const n = parseInt(LS.get(PREFIX + 'skipMinStarts'), 10); return n > 0 ? n : DEFAULT_SKIP_MIN_STARTS; },
+    get skipMinRate() { const n = parseFloat(LS.get(PREFIX + 'skipMinRate')); return n > 0 ? n : DEFAULT_SKIP_MIN_RATE; },
+    get skipOpts() { return { minStarts: this.skipMinStarts, minRate: this.skipMinRate }; },
     get days() { const n = parseInt(LS.get(PREFIX + 'days'), 10); return n > 0 ? n : 30; },
     set(k, v) { LS.set(PREFIX + k, String(v)); },
   };
   const log = (...a) => console.log('[played-markers]', ...a);
   const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
-  // ----- IndexedDB: stores "idx" (=exact | strict | ~loose key -> {last,count,recent:[ts...]}) and "meta" ({maxTs, sync}) -----
+  // ----- IndexedDB: stores "idx" (=exact | strict | ~loose key -> {last,count,recent:[ts...]}), "meta" ('state' -> {maxTs, user, sync}; 'streamsMeta' -> import summary)
+  // and "streams" (track uri -> {starts,plays,skips,msPlayed,last} from the Spotify export; independent of Last.fm) -----
   const db = await new Promise((resolve, reject) => {
-    const r = indexedDB.open('played-markers', 3);
+    const r = indexedDB.open('played-markers', 4);
     r.onupgradeneeded = (ev) => {
       const d = r.result;
       if (ev.oldVersion < 1) { d.createObjectStore('idx'); d.createObjectStore('meta'); }
       else if (ev.oldVersion < 3) { r.transaction.objectStore('idx').clear(); r.transaction.objectStore('meta').clear(); } // v2 added entry.recent, v3 adds exact (=) recording keys: wipe, full resync
+      if (ev.oldVersion < 4) d.createObjectStore('streams'); // v4: export aggregates; a v3 database keeps its idx data
     };
     r.onsuccess = () => resolve(r.result);
     r.onerror = () => reject(r.error);
@@ -295,12 +384,20 @@ if (typeof window !== 'undefined') {
   const req = (r) => new Promise((res, rej) => { r.onsuccess = () => res(r.result); r.onerror = () => rej(r.error); });
 
   const index = new Map();
+  const streams = new Map(); // uri -> {starts,plays,skips,msPlayed,last}
+  let streamsMeta = null; // {files, plays, tracks, firstYear, lastYear, importedAt}
   const meta = { maxTs: 0, user: cfg.user, sync: null }; // sync: {to,totalPages,done:[...]} while a full sync is in progress
   {
     const tx = db.transaction(['idx', 'meta'], 'readonly');
     const [keys, vals, m] = await Promise.all([req(tx.objectStore('idx').getAllKeys()), req(tx.objectStore('idx').getAll()), req(tx.objectStore('meta').get('state'))]);
     keys.forEach((k, i) => index.set(k, vals[i]));
     if (m) Object.assign(meta, m);
+  }
+  {
+    const tx = db.transaction(['streams', 'meta'], 'readonly');
+    const [keys, vals, sm] = await Promise.all([req(tx.objectStore('streams').getAllKeys()), req(tx.objectStore('streams').getAll()), req(tx.objectStore('meta').get('streamsMeta'))]);
+    keys.forEach((k, i) => streams.set(k, vals[i]));
+    streamsMeta = sm || null;
   }
   async function flush(dirty) {
     const snap = [...dirty].map((k) => [k, { ...index.get(k) }]);
@@ -314,8 +411,41 @@ if (typeof window !== 'undefined') {
   async function wipe() {
     index.clear(); Object.assign(meta, { maxTs: 0, user: cfg.user, sync: null });
     const tx = db.transaction(['idx', 'meta'], 'readwrite');
-    tx.objectStore('idx').clear(); tx.objectStore('meta').clear();
+    tx.objectStore('idx').clear(); tx.objectStore('meta').delete('state'); // Last.fm only: 'streamsMeta' and the streams store stay
     await done(tx);
+  }
+  /** Replace the whole streams store (clear + put) and its summary in one transaction. */
+  async function saveStreams(agg, summary) {
+    const tx = db.transaction(['streams', 'meta'], 'readwrite');
+    const st = tx.objectStore('streams');
+    st.clear();
+    agg.forEach((v, k) => st.put(v, k));
+    tx.objectStore('meta').put(summary, 'streamsMeta');
+    await done(tx);
+    streams.clear(); agg.forEach((v, k) => streams.set(k, v)); streamsMeta = summary;
+  }
+
+  // ----- Spotify Extended Streaming History import: files -> fresh Map, folded in chunks so the UI stays responsive -----
+  async function importStreamingFiles(files, onStatus) {
+    const agg = new Map(), seen = new Set();
+    let plays = 0, firstTs = 0, lastTs = 0, n = 0;
+    for (const file of files) {
+      let data;
+      try { data = JSON.parse(await file.text()); } catch (e) { throw new Error(`${file.name} is not valid JSON`); }
+      if (!Array.isArray(data)) throw new Error(`${file.name} is not a streaming history file (expected a JSON array)`);
+      for (let i = 0; i < data.length; i += 5000) {
+        const r = aggregateEntries(agg, data.slice(i, i + 5000), seen);
+        plays += r.plays;
+        if (r.firstTs && (!firstTs || r.firstTs < firstTs)) firstTs = r.firstTs;
+        if (r.lastTs > lastTs) lastTs = r.lastTs;
+        onStatus(`Reading ${file.name} (${n + 1}/${files.length}): ${Math.min(i + 5000, data.length)}/${data.length} entries`);
+        await sleep(0);
+      }
+      n++;
+    }
+    const summary = { files: n, plays, tracks: agg.size, firstYear: firstTs ? new Date(firstTs * 1000).getUTCFullYear() : 0, lastYear: lastTs ? new Date(lastTs * 1000).getUTCFullYear() : 0, importedAt: Math.floor(Date.now() / 1000) };
+    await saveStreams(agg, summary);
+    return summary;
   }
 
   // ----- Last.fm client: <=5 req/s, retry on rate limit / 5xx / network -----
@@ -416,6 +546,7 @@ if (typeof window !== 'undefined') {
     .pm-dot::before{content:"";box-sizing:border-box;width:8px;height:8px;border-radius:50%;}
     .pm-dot.pm-recent::before{background-color:var(--spice-button,#1ed760);}
     .pm-dot.pm-old::before{border:2px solid var(--spice-subtext,#a7a7a7);background:transparent;}
+    .pm-skip{position:absolute;left:-30px;top:50%;width:14px;height:16px;margin-top:-8px;z-index:2;display:flex;align-items:center;justify-content:center;cursor:default;pointer-events:auto;font-size:12px;line-height:1;color:var(--spice-subtext,#a7a7a7);}
     .pm-heart{background:none;border:0;padding:0;margin:0 8px 0 0;width:14px;height:14px;flex:none;display:inline-flex;align-items:center;justify-content:center;cursor:pointer;color:var(--spice-subtext,#a7a7a7);}
     .pm-heart svg{width:14px;height:14px;fill:currentColor;}
     .pm-heart.pm-liked{color:var(--spice-button,#1ed760);}
@@ -497,11 +628,20 @@ if (typeof window !== 'undefined') {
     const cell = resolveCell(row);
     cell.classList.add('pm-host');
     let dot = cell.querySelector(':scope > .pm-dot');
-    const match = lookup(index, artist, title), nowSec = Date.now() / 1000, kind = markerKind(match, nowSec, cfg.days);
+    const agg = streams.get(info.uri), match = combineMatch(lookup(index, artist, title), agg), nowSec = Date.now() / 1000, kind = markerKind(match, nowSec, cfg.days);
+    const skipped = isUsuallySkipped(agg, cfg.skipMinStarts, cfg.skipMinRate);
+    let mark = cell.querySelector(':scope > .pm-skip');
+    if (skipped && !kind) { // no dot to carry the text, so the skip marker's own tooltip does
+      if (!mark) { mark = document.createElement('span'); mark.className = 'pm-skip'; mark.textContent = '\u293C'; cell.prepend(mark); }
+      mark.style.left = '-16px'; setTip(mark, skipText(agg));
+    } else if (skipped) {
+      if (!mark) { mark = document.createElement('span'); mark.className = 'pm-skip'; mark.textContent = '\u293C'; cell.prepend(mark); }
+      mark.style.left = ''; setTip(mark, skipText(agg));
+    } else if (mark) { mark._tippy && mark._tippy.destroy(); mark.remove(); }
     if (!kind) { if (dot) { dot._tippy && dot._tippy.destroy(); dot.remove(); } return; }
     if (!dot) { dot = document.createElement('span'); cell.prepend(dot); }
     dot.className = 'pm-dot pm-' + kind;
-    setTip(dot, formatTooltip(match, nowSec, cfg.days));
+    setTip(dot, formatTooltip(match, nowSec, cfg.days, cfg.skipOpts));
   }
   function setTip(el, text) { // Spicetify.Tippy when available, native title otherwise
     if (typeof Spicetify.Tippy === 'function') {
@@ -519,10 +659,10 @@ if (typeof window !== 'undefined') {
     const item = Spicetify.Player.data && Spicetify.Player.data.item;
     const artist = item && item.artists && item.artists[0] && item.artists[0].name, title = item && item.name;
     if (!artist || !title) { playerLabelCur = null; return updatePlayerBar(); }
-    const found = lookup(index, artist, title);
+    const uri = item.uri, found = lookup(index, artist, title);
     const copy = (e) => e ? { ...e, recent: e.recent && e.recent.slice() } : null;
-    const match = { recording: copy(found.recording), song: copy(found.song) };
-    playerLabelCur = { ...playerLabel(match, Date.now() / 1000, cfg.days), never: !match.song };
+    const match = combineMatch({ recording: copy(found.recording), song: copy(found.song) }, typeof uri === 'string' ? streams.get(uri) : null);
+    playerLabelCur = { ...playerLabel(match, Date.now() / 1000, cfg.days, cfg.skipOpts), never: !asMatch(match).song };
     updatePlayerBar();
   }
   function updatePlayerBar() {
@@ -603,7 +743,7 @@ if (typeof window !== 'undefined') {
       for (const row of rows) {
         const info = fiberInfo(row);
         if (!info) continue;
-        const stamp = `${info.uri}|${version}|${index.size}|${likedCache.get(info.uri)}`;
+        const stamp = `${info.uri}|${version}|${index.size}|${streams.size}|${cfg.skipMinStarts}|${cfg.skipMinRate}|${likedCache.get(info.uri)}`;
         if (row.dataset.pmStamp === stamp) continue;
         row.dataset.pmStamp = stamp;
         jukeboxBadge(row, info);
@@ -633,10 +773,24 @@ if (typeof window !== 'undefined') {
     el.style.cssText = 'display:flex;flex-direction:column;gap:12px;color:var(--spice-text)';
     const field = (label, id, val, type = 'text') => `<label style="display:flex;flex-direction:column;gap:4px">${escapeHtml(label)}<input id="${escapeHtml(id)}" type="${escapeHtml(type)}" value="${escapeHtml(val)}" style="padding:6px;border-radius:4px;border:1px solid var(--spice-subtext);background:var(--spice-main);color:var(--spice-text)"></label>`;
     el.innerHTML = field('Last.fm username', 'pm-user', cfg.user) + field('Last.fm API key', 'pm-key', cfg.key, 'password') + field('Recent = played within N days', 'pm-days', cfg.days, 'number') + field('Mental Jukebox playlist id', 'pm-jukebox', cfg.jukebox) +
+      field('Usually skipped: min starts', 'pm-skipstarts', cfg.skipMinStarts, 'number') + field('Usually skipped: min skip rate %', 'pm-skiprate', cfg.skipMinRate, 'number') +
+      `<label style="display:flex;flex-direction:column;gap:4px">Import Spotify streaming history (Streaming_History_Audio_*.json)<input id="pm-import" type="file" multiple accept=".json,application/json"></label><div id="pm-import-status" style="font-size:12px;opacity:.7"></div>` +
       `<div style="display:flex;gap:8px"><button id="pm-save" class="main-buttons-button main-button-primary">Save</button><button id="pm-reset" class="main-buttons-button main-button-secondary">Resync from scratch</button></div><div id="pm-status" style="font-size:12px;opacity:.7"></div>`;
     const $ = (id) => el.querySelector('#' + id);
     $('pm-status').textContent = `${index.size} keys indexed` + (meta.sync ? ` (full sync ${meta.sync.done.length}/${meta.sync.totalPages} pages)` : '');
-    const save = () => { cfg.set('user', $('pm-user').value.trim() || 'mkny13'); cfg.set('apikey', $('pm-key').value.trim()); cfg.set('days', $('pm-days').value); cfg.set('jukebox', $('pm-jukebox').value.trim() || JUKEBOX_DEFAULT_ID); refreshJukebox(); notified = false; version++; schedule(); };
+    $('pm-import-status').textContent = streamsMeta ? importSummary(streamsMeta) : 'No streaming history imported';
+    $('pm-import').onchange = async (ev) => {
+      const files = [...ev.target.files];
+      if (!files.length) return;
+      const st = $('pm-import-status'), input = ev.target;
+      input.disabled = true;
+      try {
+        const summary = await importStreamingFiles(files, (m) => { st.textContent = m; });
+        st.textContent = importSummary(summary); version++; schedule(); capturePlayerEntry();
+      } catch (e) { log('import failed', e); st.textContent = 'Import failed: ' + (e && e.message || e) + (streamsMeta ? ' (previous import kept)' : ''); }
+      finally { input.disabled = false; input.value = ''; }
+    };
+    const save = () => { cfg.set('skipMinStarts', $('pm-skipstarts').value); cfg.set('skipMinRate', $('pm-skiprate').value); cfg.set('user', $('pm-user').value.trim() || 'mkny13'); cfg.set('apikey', $('pm-key').value.trim()); cfg.set('days', $('pm-days').value); cfg.set('jukebox', $('pm-jukebox').value.trim() || JUKEBOX_DEFAULT_ID); refreshJukebox(); notified = false; version++; schedule(); };
     $('pm-save').onclick = () => { save(); sync(); Spicetify.PopupModal.hide(); };
     $('pm-reset').onclick = async () => { save(); if (syncing) return toast('Played markers: a sync is running, try again shortly', true); await wipe(); version++; schedule(); sync(); Spicetify.PopupModal.hide(); };
     Spicetify.PopupModal.display({ title: 'Played markers settings', content: el });
