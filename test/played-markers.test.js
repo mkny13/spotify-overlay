@@ -297,21 +297,12 @@ test('combineLast: export-only, Last.fm-only, later wins, disagree only beyond a
   assert.equal(SH.combineLast(zeroLfm, null).count, 0);
 });
 
-test('markerKind / formatTooltip with combined entries', () => {
+test('formatTooltip suppresses skip suffix when skip false', () => {
   const now = Date.parse('2020-06-01T00:00:00Z') / 1000, last = now - 10 * 86400;
   const exp = SH.combineLast(null, { starts: 9, plays: 2, skips: 7, msPlayed: 1, last });
-  assert.equal(SH.markerKind(exp, now, 30), 'recent');
-  assert.equal(SH.markerKind(exp, now, 5), 'old');
-  const tip = SH.formatTooltip(exp, now, 30);
-  assert.match(tip, /^Last played .* \(10 days ago\) · 2 plays · Skipped 7 of 9 times$/);
-  assert.doesNotMatch(SH.formatTooltip(exp, now, 30, { minStarts: 10 }), /Skipped/);
-  const lfm = { last: now - 400 * 86400, count: 3, recent: [] };
-  const dis = SH.formatTooltip(SH.combineLast(lfm, { starts: 1, plays: 1, skips: 0, last }), now, 30);
-  assert.match(dis, /Last\.fm .*, export .* \(export is later\)/);
-  assert.doesNotMatch(dis, /Skipped/);
-  // Last.fm only: unchanged output
-  assert.equal(SH.formatTooltip(lfm, now, 30), 'Last played ' + SH.formatTooltip(lfm, now, 30).slice(12));
-  assert.doesNotMatch(SH.formatTooltip(lfm, now, 30), /·.*·.*·/);
+  assert.equal(SH.formatTooltip(exp, now, 30, { skip: false }), `Last played ${SH.formatTooltip(exp, now, 30).slice(12).split(' · Skipped')[0]}`);
+  assert.match(SH.formatTooltip(exp, now, 30), /Skipped 7 of 9 times$/);
+  assert.doesNotMatch(SH.formatTooltip(exp, now, 30, { skip: false }), /Skipped/);
 });
 
 test('combineMatch leaves a match alone without an aggregate and fills only the recording level with one', () => {

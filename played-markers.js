@@ -218,7 +218,7 @@ function formatTooltip(match, nowSec, days, skipOpts = {}) {
   const entry = asMatch(match).song;
   let extra = '';
   if (entry && entry.disagree) extra += ` · Last.fm ${fmtDate(entry.lfmLast)}, export ${fmtDate(entry.streamLast)} (${entry.source === 'export' ? 'export' : 'Last.fm'} is later)`;
-  if (entry && entry.starts && isUsuallySkipped(entry, skipOpts.minStarts, skipOpts.minRate)) extra += ` · ${skipText(entry)}`;
+  if (skipOpts.skip !== false && entry && entry.starts && isUsuallySkipped(entry, skipOpts.minStarts, skipOpts.minRate)) extra += ` · ${skipText(entry)}`;
   return base + extra;
 }
 
@@ -647,7 +647,7 @@ if (typeof window !== 'undefined') {
     if (!kind) { if (dot) { dot._tippy && dot._tippy.destroy(); dot.remove(); } return; }
     if (!dot) { dot = document.createElement('span'); cell.prepend(dot); }
     dot.className = 'pm-dot pm-' + kind;
-    setTip(dot, formatTooltip(match, nowSec, cfg.days, cfg.skipOpts));
+    setTip(dot, formatTooltip(match, nowSec, cfg.days, { ...cfg.skipOpts, skip: false }));
   }
   function setTip(el, text) { // Spicetify.Tippy when available, native title otherwise
     if (typeof Spicetify.Tippy === 'function') {
