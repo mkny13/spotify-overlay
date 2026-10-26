@@ -346,8 +346,111 @@ function toggleLiked(cache, uri) { // optimistic flip; rollback restores the pre
 }
 const likedLabel = (liked) => liked ? 'Remove from Liked Songs' : 'Save to Liked Songs';
 
+// ----- DOM selectors, URI extraction & scan diagnostics: pure helpers -----
+const ROW = '.main-trackList-trackListRow, [data-testid="tracklist-row"], [data-testid="track-row"]';
+const TITLE = '[data-testid="internal-track-link"], .main-trackList-rowTitle, a[href*="/track/"]';
+const TRACKLIST_CONTAINER = '[data-testid="track-list"], [data-testid="playlist-tracklist"], .main-trackList-trackList, [role="grid"]';
+
+function fiberInfo(el) {
+  if (!el) return null;
+  const key = Object.keys(el).find((k) => k.startsWith('__reactFiber$'));
+  for (let f = key && el[key], n = 0; f && n < 15; f = f.return, n++) {
+    const p = f.memoizedProps;
+    const uri = p && (typeof p.uri === 'string' ? p.uri : p.item && p.item.uri);
+    if (uri && uri.startsWith('spotify:track:')) return { uri, name: p.dragMetadata && p.dragMetadata.name };
+  }
+  return null;
+}
+
+function domTrackInfo(row) {
+  if (!row || !row.querySelector) return null;
+  const link = row.querySelector('a[href*="/track/"]');
+  if (!link) return null;
+  const href = (link.getAttribute && link.getAttribute('href')) || link.href || '';
+  const m = href.match(/(?:spotify:track:|[\/?]track\/)([a-zA-Z0-9]+)/);
+  if (!m) return null;
+  const uri = 'spotify:track:' + m[1];
+  const name = link.textContent ? link.textContent.trim() : undefined;
+  return { uri, name: name || undefined };
+}
+
+function rowInfo(row) {
+  return fiberInfo(row) || domTrackInfo(row);
+}
+
+function getLikedAnchor(row) {
+  if (!row || !row.querySelector) return null;
+  const add = row.querySelector(
+    '[data-testid="add-button"], [data-testid="add-to-playlist-button"], .main-addButton-button, button[aria-label="Add to Liked Songs"]'
+  );
+  if (add) return add;
+  const cells = row.querySelectorAll ? row.querySelectorAll('[role="gridcell"]') : [];
+  const last = cells[cells.length - 1];
+  if (last && last.querySelector) {
+    const btn = last.querySelector('[data-encore-id="buttonTertiary"], button');
+    if (btn) return btn;
+  }
+  return row.querySelector('[data-encore-id="buttonTertiary"]');
+}
+
+function checkScanWarnings(root, rows, infos, warnFn = console.warn, state = { noRows: false, noUris: false }) {
+  const hasContainer = !!(root && root.querySelector && root.querySelector(TRACKLIST_CONTAINER));
+  if (hasContainer && rows.length === 0) {
+    if (!state.noRows) {
+      state.noRows = true;
+      warnFn('[played-markers] Tracklist container found but no rows matched ROW selector');
+    }
+  }
+  const validUris = (infos || []).filter(Boolean).map((i) => i.uri).filter(Boolean);
+  if (rows.length > 0 && validUris.length === 0) {
+    if (!state.noUris) {
+      state.noUris = true;
+      warnFn('[played-markers] Tracklist rows found but URI extraction failed for all rows');
+    }
+  }
+  return state;
+}
+
 if (typeof module !== 'undefined') {
-  module.exports = { batchUris, applyContains, toggleLiked, likedLabel, escapeHtml, trackIdsFromUris, planCopy, copyName, JUKEBOX_DEFAULT_ID, planJukeboxAdd, jukeboxToast, cleanString, normKey, looseKey, exactKey, parseTrack, mergeTracks, lookup, markerKind, formatTooltip, daysAgo, playerLabel, classifyEntry, aggregateEntries, isUsuallySkipped, combineLast, combineMatch, importSummary, skipText };
+  module.exports = {
+    batchUris,
+    applyContains,
+    toggleLiked,
+    likedLabel,
+    escapeHtml,
+    trackIdsFromUris,
+    planCopy,
+    copyName,
+    JUKEBOX_DEFAULT_ID,
+    planJukeboxAdd,
+    jukeboxToast,
+    cleanString,
+    normKey,
+    looseKey,
+    exactKey,
+    parseTrack,
+    mergeTracks,
+    lookup,
+    markerKind,
+    formatTooltip,
+    daysAgo,
+    playerLabel,
+    classifyEntry,
+    aggregateEntries,
+    isUsuallySkipped,
+    combineLast,
+    combineMatch,
+    importSummary,
+    skipText,
+    ROW,
+    TITLE,
+    TRACKLIST_CONTAINER,
+    fiberInfo,
+    domTrackInfo,
+    rowInfo,
+    getLikedAnchor,
+    checkScanWarnings,
+  };
 }
 
 // ---------------------------------------------------------------------------
@@ -540,9 +643,7 @@ if (typeof window !== 'undefined') {
     } finally { syncing = false; }
   }
 
-  // ----- DOM: find rows -> track URI (React fiber) -> artist/title -> dot -----
-  const ROW = '.main-trackList-trackListRow, [data-testid="tracklist-row"]';
-  const TITLE = '[data-testid="internal-track-link"], .main-trackList-rowTitle';
+  // ----- DOM: find rows -> track URI (React fiber or fallback) -> artist/title -> dot -----
   const PLAYER_BAR = '[data-testid="now-playing-bar"], .main-player, [role="region"][aria-label="Player"]';
   const PLAYER_TITLE = '[data-testid="now-playing-track-link"], .main-trackInfo-trackName a, [data-testid="context-item-link-artist"] + * a';
   const style = document.createElement('style');
@@ -564,15 +665,6 @@ if (typeof window !== 'undefined') {
   document.head.appendChild(style);
 
   const metaCache = new Map(); // uri -> {artist,title}
-  function fiberInfo(el) {
-    const key = Object.keys(el).find((k) => k.startsWith('__reactFiber$'));
-    for (let f = key && el[key], n = 0; f && n < 15; f = f.return, n++) {
-      const p = f.memoizedProps;
-      const uri = p && (typeof p.uri === 'string' ? p.uri : p.item && p.item.uri);
-      if (uri && uri.startsWith('spotify:track:')) return { uri, name: p.dragMetadata && p.dragMetadata.name };
-    }
-    return null;
-  }
   async function resolveMeta(uris) { // fallback when the row doesn't show artist/title
     const need = uris.filter((u) => !metaCache.has(u) && trackIdsFromUris([u]).length);
     for (let i = 0; i < need.length; i += 50) {
@@ -716,11 +808,10 @@ if (typeof window !== 'undefined') {
     version++; schedule();
   }
   function likedHeart(row, info) {
-    const add = row.querySelector('[data-testid="add-button"], [data-testid="add-to-playlist-button"], .main-addButton-button');
     let btn = row.querySelector('.pm-heart');
     const liked = likedCache.get(info.uri);
     if (liked === undefined || !LIB || !LIB.add) { if (btn) btn.remove(); return; }
-    const anchor = add || (() => { const cells = row.querySelectorAll('[role="gridcell"]'); const last = cells[cells.length - 1]; return last && last.querySelector('button'); })();
+    const anchor = getLikedAnchor(row);
     if (!anchor || !anchor.parentNode) { if (btn) btn.remove(); return; }
     if (!btn) {
       btn = document.createElement('button'); btn.type = 'button'; btn.className = 'pm-heart';
@@ -739,15 +830,17 @@ if (typeof window !== 'undefined') {
   setInterval(() => { likedCache.clear(); version++; schedule(); }, 60 * 1000); // fallback re-check
 
   let warned = false, pending = false, playerWarned = false;
+  const scanWarnState = { noRows: false, noUris: false };
   async function scan() {
     pending = false;
     try {
       const rows = [...document.querySelectorAll(ROW)].filter((r) => !r.parentElement.closest(ROW));
       const todo = [];
-      const infos = rows.map(fiberInfo);
+      const infos = rows.map(rowInfo);
+      checkScanWarnings(document, rows, infos, console.warn, scanWarnState);
       await fetchLiked(infos.filter(Boolean).map((i) => i.uri));
       for (const row of rows) {
-        const info = fiberInfo(row);
+        const info = rowInfo(row);
         if (!info) continue;
         const stamp = `${info.uri}|${version}|${index.size}|${streams.size}|${cfg.skipMinStarts}|${cfg.skipMinRate}|${likedCache.get(info.uri)}`;
         if (row.dataset.pmStamp === stamp) continue;

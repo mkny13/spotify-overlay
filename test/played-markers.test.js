@@ -335,3 +335,219 @@ test('export data for one recording does not leak to the song level of a loose m
 test('importSummary formats counts and year range', () => {
   assert.equal(SH.importSummary({ plays: 212431, tracks: 18902, firstYear: 2009, lastYear: 2026 }), 'Imported 212,431 plays across 18,902 tracks, 2009–2026');
 });
+
+// ---------------------------------------------------------------------------
+// DOM fixtures: selectors, row URI extraction (fiber & fallback), and scan diagnostics
+// ---------------------------------------------------------------------------
+
+function mockElement(tag, attrs = {}, children = [], text = '') {
+  const el = {
+    tagName: tag.toUpperCase(),
+    attributes: { ...attrs },
+    children: [...children],
+    textContent: text,
+    dataset: {},
+    parentElement: null,
+    getAttribute(name) { return this.attributes[name] ?? null; },
+    setAttribute(name, val) { this.attributes[name] = String(val); },
+    querySelector(selector) {
+      return this.querySelectorAll(selector)[0] || null;
+    },
+    querySelectorAll(selector) {
+      const selectors = selector.split(',').map((s) => s.trim());
+      const results = [];
+      const match = (node) => {
+        for (const sel of selectors) {
+          if (matchesSimple(node, sel)) return true;
+        }
+        return false;
+      };
+      const walk = (node) => {
+        for (const child of node.children) {
+          if (match(child)) results.push(child);
+          walk(child);
+        }
+      };
+      walk(this);
+      return results;
+    },
+    closest(selector) {
+      let cur = this;
+      while (cur) {
+        const selectors = selector.split(',').map((s) => s.trim());
+        for (const sel of selectors) {
+          if (matchesSimple(cur, sel)) return cur;
+        }
+        cur = cur.parentElement;
+      }
+      return null;
+    },
+  };
+  for (const child of children) {
+    child.parentElement = el;
+  }
+  return el;
+}
+
+function matchesSimple(node, sel) {
+  if (!node || !sel) return false;
+  let s = sel.trim();
+  const tagMatch = s.match(/^([a-zA-Z0-9]+)(.*)$/);
+  if (tagMatch) {
+    if (node.tagName !== tagMatch[1].toUpperCase()) return false;
+    s = tagMatch[2];
+  }
+  if (!s) return true;
+  const classMatch = s.match(/^\.([a-zA-Z0-9_-]+)$/);
+  if (classMatch) {
+    const classAttr = node.getAttribute('class') || '';
+    return classAttr.split(/\s+/).includes(classMatch[1]);
+  }
+  const attrContains = s.match(/^\[([a-zA-Z0-9_-]+)\*="([^"]+)"\]$/);
+  if (attrContains) {
+    const val = node.getAttribute(attrContains[1]);
+    return val !== null && val.includes(attrContains[2]);
+  }
+  const attrExact = s.match(/^\[([a-zA-Z0-9_-]+)="([^"]+)"\]$/);
+  if (attrExact) {
+    return node.getAttribute(attrExact[1]) === attrExact[2];
+  }
+  return false;
+}
+
+const PM = require('../played-markers.js');
+
+test('ROW selector matches modern row wrappers', () => {
+  assert.ok(PM.ROW, 'ROW selector must be defined and exported');
+  assert.match(PM.ROW, /\.main-trackList-trackListRow/);
+  assert.match(PM.ROW, /\[data-testid="tracklist-row"\]/);
+  assert.match(PM.ROW, /\[data-testid="track-row"\]/);
+});
+
+test('TITLE selector matches modern track title links', () => {
+  assert.ok(PM.TITLE, 'TITLE selector must be defined and exported');
+  assert.match(PM.TITLE, /\[data-testid="internal-track-link"\]/);
+  assert.match(PM.TITLE, /\.main-trackList-rowTitle/);
+  assert.match(PM.TITLE, /a\[href\*="\/track\/"\]/);
+});
+
+test('fiberInfo extracts track URI and name from React fiber', () => {
+  const row = mockElement('div', { class: 'main-trackList-trackListRow' });
+  row.__reactFiber$abc = {
+    memoizedProps: {
+      uri: 'spotify:track:4cOdK2wGLETKBW3PvgPWqT',
+      dragMetadata: { name: 'Bohemian Rhapsody' },
+    },
+  };
+  const info = PM.fiberInfo(row);
+  assert.deepEqual(info, {
+    uri: 'spotify:track:4cOdK2wGLETKBW3PvgPWqT',
+    name: 'Bohemian Rhapsody',
+  });
+});
+
+test('fiberInfo traverses return fiber chain to find item.uri', () => {
+  const row = mockElement('div', { 'data-testid': 'tracklist-row' });
+  row.__reactFiber$xyz = {
+    memoizedProps: {},
+    return: {
+      memoizedProps: {
+        item: { uri: 'spotify:track:2takcwOaAZWiRQFLAPBhVw' },
+      },
+    },
+  };
+  const info = PM.fiberInfo(row);
+  assert.equal(info.uri, 'spotify:track:2takcwOaAZWiRQFLAPBhVw');
+});
+
+test('domTrackInfo extracts spotify:track:<id> and name from anchor fallback', () => {
+  const link1 = mockElement('a', { href: '/track/4cOdK2wGLETKBW3PvgPWqT', 'data-testid': 'internal-track-link' }, [], 'Bohemian Rhapsody');
+  const row1 = mockElement('div', { 'data-testid': 'tracklist-row' }, [link1]);
+  assert.deepEqual(PM.domTrackInfo(row1), {
+    uri: 'spotify:track:4cOdK2wGLETKBW3PvgPWqT',
+    name: 'Bohemian Rhapsody',
+  });
+
+  const link2 = mockElement('a', { href: 'https://open.spotify.com/track/2takcwOaAZWiRQFLAPBhVw?si=123' }, [], 'Heroes');
+  const row2 = mockElement('div', { 'data-testid': 'track-row' }, [link2]);
+  assert.deepEqual(PM.domTrackInfo(row2), {
+    uri: 'spotify:track:2takcwOaAZWiRQFLAPBhVw',
+    name: 'Heroes',
+  });
+
+  const rowNoLink = mockElement('div', { 'data-testid': 'tracklist-row' });
+  assert.equal(PM.domTrackInfo(rowNoLink), null);
+});
+
+test('rowInfo falls back to DOM when React fiber returns null', () => {
+  const link = mockElement('a', { href: '/track/4cOdK2wGLETKBW3PvgPWqT' }, [], 'Track Fallback');
+  const row = mockElement('div', { 'data-testid': 'track-row' }, [link]);
+  assert.equal(PM.fiberInfo(row), null);
+  const info = PM.rowInfo(row);
+  assert.deepEqual(info, {
+    uri: 'spotify:track:4cOdK2wGLETKBW3PvgPWqT',
+    name: 'Track Fallback',
+  });
+});
+
+test('getLikedAnchor finds modern action buttons and fallbacks', () => {
+  // modern aria-label
+  const modernBtn = mockElement('button', { 'aria-label': 'Add to Liked Songs' });
+  const row1 = mockElement('div', {}, [modernBtn]);
+  assert.equal(PM.getLikedAnchor(row1), modernBtn);
+
+  // buttonTertiary in action gridcell
+  const tertiaryBtn = mockElement('button', { 'data-encore-id': 'buttonTertiary' });
+  const cell = mockElement('div', { role: 'gridcell' }, [tertiaryBtn]);
+  const row2 = mockElement('div', {}, [cell]);
+  assert.equal(PM.getLikedAnchor(row2), tertiaryBtn);
+
+  // legacy data-testid="add-button"
+  const legacyAdd = mockElement('button', { 'data-testid': 'add-button' });
+  const row3 = mockElement('div', {}, [legacyAdd]);
+  assert.equal(PM.getLikedAnchor(row3), legacyAdd);
+});
+
+test('checkScanWarnings warns when container exists but no rows match ROW selector', () => {
+  const warnings = [];
+  const warn = (msg) => warnings.push(msg);
+  const container = mockElement('div', { 'data-testid': 'track-list' });
+  const root = mockElement('div', {}, [container]);
+
+  const state = { noRows: false, noUris: false };
+  PM.checkScanWarnings(root, [], [], warn, state);
+  assert.equal(warnings.length, 1);
+  assert.match(warnings[0], /container found but no rows matched/i);
+
+  // Does not log repeatedly
+  PM.checkScanWarnings(root, [], [], warn, state);
+  assert.equal(warnings.length, 1);
+});
+
+test('checkScanWarnings warns when rows match but URI extraction fails for all rows', () => {
+  const warnings = [];
+  const warn = (msg) => warnings.push(msg);
+  const row = mockElement('div', { 'data-testid': 'tracklist-row' });
+  const root = mockElement('div', {}, [row]);
+
+  const state = { noRows: false, noUris: false };
+  PM.checkScanWarnings(root, [row], [null], warn, state);
+  assert.equal(warnings.length, 1);
+  assert.match(warnings[0], /URI extraction failed for all rows/i);
+
+  // Does not log repeatedly
+  PM.checkScanWarnings(root, [row], [null], warn, state);
+  assert.equal(warnings.length, 1);
+});
+
+test('checkScanWarnings does not warn when rows and URIs exist', () => {
+  const warnings = [];
+  const warn = (msg) => warnings.push(msg);
+  const link = mockElement('a', { href: '/track/4cOdK2wGLETKBW3PvgPWqT' });
+  const row = mockElement('div', { 'data-testid': 'tracklist-row' }, [link]);
+  const container = mockElement('div', { 'data-testid': 'track-list' }, [row]);
+
+  const state = { noRows: false, noUris: false };
+  PM.checkScanWarnings(container, [row], [{ uri: 'spotify:track:4cOdK2wGLETKBW3PvgPWqT' }], warn, state);
+  assert.equal(warnings.length, 0);
+});
