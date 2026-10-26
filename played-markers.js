@@ -653,7 +653,8 @@ if (typeof window !== 'undefined') {
     .pm-dot::before{content:"";box-sizing:border-box;width:8px;height:8px;border-radius:50%;}
     .pm-dot.pm-recent::before{background-color:var(--spice-button,#1ed760);}
     .pm-dot.pm-old::before{border:2px solid var(--spice-subtext,#a7a7a7);background:transparent;}
-    .pm-skip{position:absolute;left:-30px;top:50%;width:14px;height:16px;margin-top:-8px;z-index:2;display:flex;align-items:center;justify-content:center;cursor:default;pointer-events:auto;font-size:12px;line-height:1;color:var(--spice-subtext,#a7a7a7);}
+     .pm-skip{position:absolute;left:-30px;top:50%;width:14px;height:16px;margin-top:-8px;z-index:2;display:flex;align-items:center;justify-content:center;cursor:default;pointer-events:auto;font-size:12px;line-height:1;color:var(--spice-subtext,#a7a7a7);}
+     .pm-skip.pm-solo{left:-16px;}
     .pm-heart{background:none;border:0;padding:0;margin:0 8px 0 0;width:14px;height:14px;flex:none;display:inline-flex;align-items:center;justify-content:center;cursor:pointer;color:var(--spice-subtext,#a7a7a7);}
     .pm-heart svg{width:14px;height:14px;fill:currentColor;}
     .pm-heart.pm-liked{color:var(--spice-button,#1ed760);}
@@ -731,10 +732,10 @@ if (typeof window !== 'undefined') {
     let mark = cell.querySelector(':scope > .pm-skip');
     if (skipped && !kind) { // no dot to carry the text, so the skip marker's own tooltip does
       if (!mark) { mark = document.createElement('span'); mark.className = 'pm-skip'; mark.textContent = '\u293C'; cell.prepend(mark); }
-      mark.style.left = '-16px'; setTip(mark, skipText(agg));
+      mark.classList.add('pm-solo'); setTip(mark, skipText(agg));
     } else if (skipped) {
       if (!mark) { mark = document.createElement('span'); mark.className = 'pm-skip'; mark.textContent = '\u293C'; cell.prepend(mark); }
-      mark.style.left = ''; setTip(mark, skipText(agg));
+      mark.classList.remove('pm-solo'); setTip(mark, skipText(agg));
     } else if (mark) { mark._tippy && mark._tippy.destroy(); mark.remove(); }
     if (!kind) { if (dot) { dot._tippy && dot._tippy.destroy(); dot.remove(); } return; }
     if (!dot) { dot = document.createElement('span'); cell.prepend(dot); }
