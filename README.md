@@ -55,7 +55,7 @@ retry in the sync block).
 | Surface | Status | Verified by |
 |---|---|---|
 | Last.fm `user.getRecentTracks` JSON contract — `body.recenttracks.track[]` entries with `artist['#text']`, `name`, `date.uts`; pagination via `@attr.totalPages` and `@attr.nowplaying` skip; error via `body.error` | verified | `scripts/lastfm-smoke.mjs` (live Last.fm API; needs `LASTFM_API_KEY`, not in CI) |
-| Pure logic — `normKey`, `looseKey`, `exactKey`, `parseTrack`, `mergeTracks`, `lookup`, `markerKind`, `formatTooltip`, `playerLabel`, `planCopy`, `copyName`, `batchUris`, `applyContains`, `toggleLiked`, `likedLabel`, `escapeHtml`, `trackIdsFromUris`, `planJukeboxAdd`, `jukeboxToast` | verified | `node --test` in `test/` (`test/played-markers.test.js`, `test/playlist-copy.test.js`) |
+| Pure logic — `normKey`, `looseKey`, `exactKey`, `parseTrack`, `mergeTracks`, `lookup`, `markerKind`, `formatTooltip`, `playerLabel`, `planCopy`, `copyName`, `batchUris`, `applyContains`, `toggleLiked`, `likedLabel`, `escapeHtml`, `trackIdsFromUris`, `planJukeboxAdd`, `jukeboxToast`, `fiberInfo`, `domTrackInfo`, `rowInfo`, `getLikedAnchor`, `checkScanWarnings` | verified | `node --test` in `test/` (`test/played-markers.test.js`, `test/playlist-copy.test.js`) |
 
 No DOM selector, CSS theme variable, or LibraryAPI/Spicetify event name or shape is verifiable
 from CI; everything below is **guessed** from Spicetify/Spotify conventions and confirmed only in
@@ -65,12 +65,14 @@ the owner's live Spotify bundle.
 
 | Selector | Status | What it finds |
 |---|---|---|
-| `.main-trackList-trackListRow`, `[data-testid="tracklist-row"]` | guessed | Track-list row container (`ROW`) |
-| `[data-testid="internal-track-link"]`, `.main-trackList-rowTitle` | guessed | Track title text (`TITLE`) |
+| `.main-trackList-trackListRow`, `[data-testid="tracklist-row"]`, `[data-testid="track-row"]` | guessed | Track-list row container (`ROW`) |
+| `[data-testid="internal-track-link"]`, `.main-trackList-rowTitle`, `a[href*="/track/"]` | guessed | Track title text (`TITLE`) |
+| `a[href*="/track/"]` | guessed | Track URI fallback (`spotify:track:<id>`) when React fiber returns null (`domTrackInfo`) |
+| `[data-testid="track-list"]`, `[data-testid="playlist-tracklist"]`, `.main-trackList-trackList`, `[role="grid"]` | guessed | Tracklist container for warning diagnostics (`TRACKLIST_CONTAINER`) |
 | `a[href*="/artist/"]` | guessed | Artist text within a row |
 | `[role="gridcell"]` | guessed | Title/action cell container (`resolveCell`, `likedHeart`) |
-| `[data-testid="add-button"]`, `[data-testid="add-to-playlist-button"]`, `.main-addButton-button` | guessed | Add-to-playlist button — heart anchor left of the green check |
-| `button` (first in last `[role="gridcell"]`) | guessed | Heart anchor fallback when no add-button |
+| `[data-testid="add-button"]`, `[data-testid="add-to-playlist-button"]`, `.main-addButton-button`, `button[aria-label="Add to Liked Songs"]` | guessed | Add-to-playlist / Liked Songs button — heart anchor left of the green check |
+| `[data-encore-id="buttonTertiary"]`, `button` (in last `[role="gridcell"]`) | guessed | Heart anchor fallback when no add-button (`getLikedAnchor`) |
 | `[data-testid="now-playing-bar"]`, `.main-player`, `[role="region"][aria-label="Player"]` | guessed | Player bar (`PLAYER_BAR`) |
 | `[data-testid="now-playing-track-link"]`, `.main-trackInfo-trackName a`, `[data-testid="context-item-link-artist"] + * a` | guessed | Currently-playing track title (`PLAYER_TITLE`) |
 | `__reactFiber$<suffix>` (element property) | guessed | React fiber walk to read `uri`/`item.uri` and `dragMetadata.name` |
