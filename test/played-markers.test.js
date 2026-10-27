@@ -1,6 +1,6 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const { normKey, looseKey, exactKey, parseTrack, mergeTracks, lookup, markerKind, formatTooltip, playerLabel, planJukeboxAdd, jukeboxToast, JUKEBOX_DEFAULT_ID } = require('../played-markers.js');
+const { normKey, looseKey, exactKey, parseTrack, mergeTracks, lookup, markerKind, formatTooltip, playerLabel, planJukeboxAdd, jukeboxToast, JUKEBOX_DEFAULT_ID, pagesToFetch, capMap } = require('../played-markers.js');
 
 const same = (a, b) => assert.equal(normKey(...a), normKey(...b), `${a} vs ${b}`);
 const differ = (a, b) => assert.notEqual(normKey(...a), normKey(...b), `${a} vs ${b}`);
@@ -550,4 +550,28 @@ test('checkScanWarnings does not warn when rows and URIs exist', () => {
   const state = { noRows: false, noUris: false };
   PM.checkScanWarnings(container, [row], [{ uri: 'spotify:track:4cOdK2wGLETKBW3PvgPWqT' }], warn, state);
   assert.equal(warnings.length, 0);
+});
+
+test('pagesToFetch: empty done, partial out of order, complete, totalPages 1', () => {
+  assert.deepEqual(pagesToFetch({ totalPages: 4, done: [] }), [1, 2, 3, 4]);
+  assert.deepEqual(pagesToFetch({ totalPages: 5, done: [4, 2] }), [1, 3, 5]);
+  assert.deepEqual(pagesToFetch({ totalPages: 3, done: [2, 1, 3] }), []);
+  assert.deepEqual(pagesToFetch({ totalPages: 1, done: [] }), [1]);
+  assert.deepEqual(pagesToFetch({ totalPages: 1, done: [1] }), []);
+});
+
+test('capMap: under cap unchanged, over cap removes oldest and keeps newest', () => {
+  const m1 = new Map([['a', 1], ['b', 2]]);
+  assert.equal(capMap(m1, 5), m1);
+  assert.deepEqual([...m1], [['a', 1], ['b', 2]]);
+
+  const m2 = new Map([['a', 1], ['b', 2], ['c', 3], ['d', 4]]);
+  assert.equal(capMap(m2, 2), m2);
+  assert.deepEqual([...m2], [['c', 3], ['d', 4]]);
+
+  const m3 = new Map([['x', 10], ['y', 20]]);
+  capMap(m3, 2);
+  m3.set('z', 30);
+  capMap(m3, 2);
+  assert.deepEqual([...m3], [['y', 20], ['z', 30]]);
 });

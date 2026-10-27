@@ -411,8 +411,31 @@ function checkScanWarnings(root, rows, infos, warnFn = console.warn, state = { n
   return state;
 }
 
+/** Ascending page numbers in 1..totalPages that are not in done. */
+function pagesToFetch(syncState) {
+  const total = (syncState && syncState.totalPages) || 0;
+  const have = new Set((syncState && syncState.done) || []);
+  const pages = [];
+  for (let p = 1; p <= total; p++) {
+    if (!have.has(p)) pages.push(p);
+  }
+  return pages;
+}
+
+/** If map has more than max entries, deletes oldest entries until size <= max, then returns the map. */
+function capMap(map, max) {
+  if (!map || typeof map.size !== 'number') return map;
+  while (map.size > max) {
+    const oldest = map.keys().next().value;
+    map.delete(oldest);
+  }
+  return map;
+}
+
 if (typeof module !== 'undefined') {
   module.exports = {
+    pagesToFetch,
+    capMap,
     batchUris,
     applyContains,
     toggleLiked,
@@ -480,6 +503,8 @@ if (typeof window !== 'undefined') {
   // and "streams" (track uri -> {starts,plays,skips,msPlayed,last} from the Spotify export; independent of Last.fm) -----
   const db = await new Promise((resolve, reject) => {
     const r = indexedDB.open('played-markers', 4);
+    let blockedLogged = false;
+    r.onblocked = () => { if (!blockedLogged) { blockedLogged = true; log('database open blocked'); } };
     r.onupgradeneeded = (ev) => {
       const d = r.result;
       if (ev.oldVersion < 1) { d.createObjectStore('idx'); d.createObjectStore('meta'); }
@@ -489,6 +514,7 @@ if (typeof window !== 'undefined') {
     r.onsuccess = () => resolve(r.result);
     r.onerror = () => reject(r.error);
   });
+  db.onversionchange = () => { db.close(); log('database upgraded elsewhere; reload Spotify to resume'); };
   const done = (tx) => new Promise((res, rej) => { tx.oncomplete = res; tx.onerror = tx.onabort = () => rej(tx.error); });
   const req = (r) => new Promise((res, rej) => { r.onsuccess = () => res(r.result); r.onerror = () => rej(r.error); });
 
@@ -584,15 +610,19 @@ if (typeof window !== 'undefined') {
   let syncing = false, version = 0, notified = false;
   const toast = (m, err) => Spicetify.showNotification(m, !!err);
 
+  function mergePage(rt, dirty) {
+    const r = mergeTracks(index, [].concat((rt && rt.track) || []));
+    r.dirty.forEach((k) => dirty.add(k));
+    meta.maxTs = Math.max(meta.maxTs, r.maxTs);
+  }
+
   async function runPages(params, totalPages, pages, dirty) {
     const queue = [...pages]; let sinceFlush = 0, fetched = meta.sync ? meta.sync.done.length : 0;
     const worker = async () => {
       while (queue.length) {
         const page = queue.shift();
         const rt = await lfm({ ...params, page });
-        const r = mergeTracks(index, [].concat(rt.track || []));
-        r.dirty.forEach((k) => dirty.add(k));
-        meta.maxTs = Math.max(meta.maxTs, r.maxTs);
+        mergePage(rt, dirty);
         if (meta.sync) { meta.sync.done.push(page); fetched++; }
         if (++sinceFlush >= 10) { sinceFlush = 0; await flush(dirty); }
         if (meta.sync && fetched % 50 === 0) toast(`Played markers: synced ${fetched}/${totalPages} pages`);
@@ -617,13 +647,12 @@ if (typeof window !== 'undefined') {
           const first = await lfm({ to, page: 1 });
           const totalPages = parseInt(first['@attr']?.totalPages, 10) || 1;
           meta.sync = { to, totalPages, done: [] };
-          const r = mergeTracks(index, [].concat(first.track || []));
-          r.dirty.forEach((k) => dirty.add(k)); meta.maxTs = Math.max(meta.maxTs, r.maxTs); meta.sync.done.push(1);
+          mergePage(first, dirty); meta.sync.done.push(1);
           await flush(dirty);
           toast(`Played markers: syncing ${totalPages} pages of scrobbles in the background`);
         }
-        const { to, totalPages, done: d } = meta.sync, have = new Set(d);
-        const pages = []; for (let p = 1; p <= totalPages; p++) if (!have.has(p)) pages.push(p);
+        const { to, totalPages } = meta.sync;
+        const pages = pagesToFetch(meta.sync);
         await runPages({ to }, totalPages, pages, dirty);
         meta.sync = null; await flush(dirty);
         toast(`Played markers: sync complete (${index.size} keys)`);
@@ -631,8 +660,7 @@ if (typeof window !== 'undefined') {
         const params = { from: meta.maxTs + 1, to: Math.floor(Date.now() / 1000) };
         const first = await lfm({ ...params, page: 1 });
         const total = parseInt(first['@attr']?.totalPages, 10) || 1;
-        const r = mergeTracks(index, [].concat(first.track || []));
-        r.dirty.forEach((k) => dirty.add(k)); meta.maxTs = Math.max(meta.maxTs, r.maxTs);
+        mergePage(first, dirty);
         await flush(dirty);
         if (total > 1) await runPages(params, total, Array.from({ length: total - 1 }, (_, i) => i + 2), dirty);
       }
@@ -673,6 +701,7 @@ if (typeof window !== 'undefined') {
       try {
         const r = await Spicetify.CosmosAsync.get('https://api.spotify.com/v1/tracks?ids=' + trackIdsFromUris(batch).join(','));
         (r.tracks || []).forEach((t, j) => t && metaCache.set(batch[j], { artist: t.artists[0].name, title: t.name }));
+        capMap(metaCache, 5000);
       } catch (e) { log('track metadata fallback failed', e); }
     }
   }
