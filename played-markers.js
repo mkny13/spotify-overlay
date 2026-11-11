@@ -264,6 +264,16 @@ function trackIdsFromUris(uris) {
 
 const JUKEBOX_DEFAULT_ID = '1mdo4WRTdwQURmqxy0EhxX';
 
+/** 22-char base62 playlist id from a bare id, spotify:playlist: URI, or open.spotify.com/playlist/ URL (query/hash allowed); null for anything else. */
+function parsePlaylistId(input) {
+  if (typeof input !== 'string') return null;
+  const s = input.trim();
+  const m = /^(?:spotify:playlist:|https:\/\/open\.spotify\.com\/playlist\/)?([A-Za-z0-9]{22})(?:[?#].*)?$/.exec(s);
+  if (!m) return null;
+  if (/^[?#]/.test(s.slice(m[1].length)) && !s.startsWith('https://')) return null;
+  return m[1];
+}
+
 /** Split a selection into tracks to append and tracks to skip. Non-track URIs are dropped; duplicates within the selection collapse. */
 function planJukeboxAdd(uris, existing) {
   const toAdd = [], already = [], seen = new Set();
@@ -445,6 +455,7 @@ if (typeof module !== 'undefined') {
     planCopy,
     copyName,
     JUKEBOX_DEFAULT_ID,
+    parsePlaylistId,
     planJukeboxAdd,
     jukeboxToast,
     cleanString,
@@ -489,7 +500,7 @@ if (typeof window !== 'undefined') {
   const cfg = {
     get user() { return LS.get(PREFIX + 'user') || 'mkny13'; },
     get key() { return LS.get(PREFIX + 'apikey') || ''; },
-    get jukebox() { return (LS.get(PREFIX + 'jukebox') || JUKEBOX_DEFAULT_ID).replace(/^spotify:playlist:/, '').trim() || JUKEBOX_DEFAULT_ID; },
+    get jukebox() { return parsePlaylistId(LS.get(PREFIX + 'jukebox') || '') || JUKEBOX_DEFAULT_ID; },
     get skipMinStarts() { const n = parseInt(LS.get(PREFIX + 'skipMinStarts'), 10); return n > 0 ? n : DEFAULT_SKIP_MIN_STARTS; },
     get skipMinRate() { const n = parseFloat(LS.get(PREFIX + 'skipMinRate')); return n > 0 ? n : DEFAULT_SKIP_MIN_RATE; },
     get skipOpts() { return { minStarts: this.skipMinStarts, minRate: this.skipMinRate }; },
@@ -919,7 +930,7 @@ if (typeof window !== 'undefined') {
       } catch (e) { log('import failed', e); st.textContent = 'Import failed: ' + (e && e.message || e) + (streamsMeta ? ' (previous import kept)' : ''); }
       finally { input.disabled = false; input.value = ''; }
     };
-    const save = () => { cfg.set('skipMinStarts', $('pm-skipstarts').value); cfg.set('skipMinRate', $('pm-skiprate').value); cfg.set('user', $('pm-user').value.trim() || 'mkny13'); cfg.set('apikey', $('pm-key').value.trim()); cfg.set('days', $('pm-days').value); cfg.set('jukebox', $('pm-jukebox').value.trim() || JUKEBOX_DEFAULT_ID); refreshJukebox(); notified = false; version++; schedule(); };
+    const save = () => { cfg.set('skipMinStarts', $('pm-skipstarts').value); cfg.set('skipMinRate', $('pm-skiprate').value); cfg.set('user', $('pm-user').value.trim() || 'mkny13'); cfg.set('apikey', $('pm-key').value.trim()); cfg.set('days', $('pm-days').value); const jb = $('pm-jukebox').value.trim(); if (!jb) cfg.set('jukebox', JUKEBOX_DEFAULT_ID); else { const jid = parsePlaylistId(jb); if (jid) cfg.set('jukebox', jid); else toast('Jukebox playlist id not recognised; keeping the previous one', true); } refreshJukebox(); notified = false; version++; schedule(); };
     $('pm-save').onclick = () => { save(); sync(); Spicetify.PopupModal.hide(); };
     $('pm-reset').onclick = async () => { save(); if (syncing) return toast('Played markers: a sync is running, try again shortly', true); await wipe(); version++; schedule(); sync(); Spicetify.PopupModal.hide(); };
     Spicetify.PopupModal.display({ title: 'Played markers settings', content: el });
