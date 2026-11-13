@@ -264,13 +264,13 @@ function trackIdsFromUris(uris) {
 
 const JUKEBOX_DEFAULT_ID = '1mdo4WRTdwQURmqxy0EhxX';
 
-/** 22-char base62 playlist id from a bare id, spotify:playlist: URI, or open.spotify.com/playlist/ URL (query/hash allowed); null for anything else. */
+/** 22-char base62 playlist id from a bare id, spotify:playlist: URI, or open.spotify.com/playlist/ URL (query/hash allowed only on the URL); null for anything else. */
 function parsePlaylistId(input) {
   if (typeof input !== 'string') return null;
   const s = input.trim();
-  const m = /^(?:spotify:playlist:|https:\/\/open\.spotify\.com\/playlist\/)?([A-Za-z0-9]{22})(?:[?#].*)?$/.exec(s);
+  const m = /^(?:spotify:playlist:|https:\/\/open\.spotify\.com\/playlist\/)?([A-Za-z0-9]{22})([?#].*)?$/.exec(s);
   if (!m) return null;
-  if (/^[?#]/.test(s.slice(m[1].length)) && !s.startsWith('https://')) return null;
+  if (m[2] && !s.startsWith('https://')) return null;
   return m[1];
 }
 
