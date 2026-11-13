@@ -9,10 +9,13 @@ test('parsePlaylistId accepts bare id, URI, and URLs', () => {
   assert.equal(parsePlaylistId(`  ${ID} `), ID);
   assert.equal(parsePlaylistId(`${ID}?si=x`), null);
   assert.equal(parsePlaylistId(`spotify:playlist:${ID}`), ID);
-  assert.equal(parsePlaylistId(`spotify:playlist:${ID}?si=x`), null);
   assert.equal(parsePlaylistId(`https://open.spotify.com/playlist/${ID}`), ID);
   assert.equal(parsePlaylistId(`https://open.spotify.com/playlist/${ID}?si=abc123`), ID);
   assert.equal(parsePlaylistId(`https://open.spotify.com/playlist/${ID}#x`), ID);
+});
+
+test('parsePlaylistId rejects query suffixes on Spotify playlist URIs', () => {
+  assert.equal(parsePlaylistId(`spotify:playlist:${ID}?si=x`), null);
 });
 
 test('parsePlaylistId rejects everything else', () => {
