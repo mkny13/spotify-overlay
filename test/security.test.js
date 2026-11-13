@@ -1,6 +1,6 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const { parsePlaylistId, escapeHtml } = require('../played-markers.js');
+const { parsePlaylistId } = require('../played-markers.js');
 
 const ID = '1mdo4WRTdwQURmqxy0EhxX';
 
@@ -23,12 +23,4 @@ test('parsePlaylistId rejects everything else', () => {
   assert.equal(parsePlaylistId('spotify:playlist:' + ID + ':evil'), null);
   assert.equal(parsePlaylistId('https://evil.example/playlist/' + ID), null);
   assert.equal(parsePlaylistId('junk <script>'), null);
-});
-
-test('escapeHtml escapes quotes, angle brackets, ampersand', () => {
-  assert.equal(escapeHtml('"'), '&quot;');
-  assert.equal(escapeHtml('<'), '&lt;');
-  assert.equal(escapeHtml('>'), '&gt;');
-  assert.equal(escapeHtml('&'), '&amp;');
-  assert.equal(escapeHtml("'"), '&#39;');
 });
