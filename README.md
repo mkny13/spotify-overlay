@@ -9,8 +9,10 @@ Spicetify extension that marks tracks in Spotify tracklists (playlists, albums, 
   - when this exact recording (e.g. one live version) differs from the song overall, two lines:
     `This recording: played 2× · last 3 Mar 2026` / `Song overall: played 41× · last 9 Oct 2026`. The dot colour follows the song.
 - Liked Songs heart: a small heart just left of Spotify's green check shows whether the track is in Liked Songs (filled = Liked, hollow on row hover = not). Click to save/remove; playlists are untouched.
+- Mental Jukebox: right-click a track to "Add to Mental Jukebox" (or Alt+J while playing) to append it to your configured playlist; tracks already on the playlist display an `MJ` badge.
+- player-bar last-played label: shows the last-played date and play count for the currently playing track in the player bar (`playerLabel`).
 
-Last.fm is never queried per track. On first run the extension downloads your scrobble history (`user.getRecentTracks`, 200/page, 4 parallel, <=5 req/s) into IndexedDB as a compact `normKey(artist,title) -> {last,count}` map. The sync is resumable if Spotify closes mid-way; afterwards only new scrobbles (`from=<last synced>`) are fetched, every ~10 min.
+Last.fm is never queried per track. On first run the extension downloads your scrobble history (`user.getRecentTracks`, 200/page, 4 parallel, <=5 req/s) into IndexedDB as a compact `exactKey / normKey / ~looseKey -> {last, count, recent}` map. The sync is resumable if Spotify closes mid-way; afterwards only new scrobbles (`from=<last synced>`) are fetched, every ~10 min.
 
 ## Install
 
@@ -20,7 +22,7 @@ cp played-markers.js ~/.config/spicetify/Extensions/ && spicetify config extensi
 
 ## Settings
 
-Profile menu -> "Played markers settings": Last.fm username (default `mkny13`), API key (required, never stored in the file; kept in Spicetify.LocalStorage), days X, and "Resync from scratch". Changing the username also starts a fresh index.
+Profile menu -> "Played markers settings": Last.fm username (default `mkny13`), API key (required, never stored in the file; kept in Spicetify.LocalStorage), days X, and "Resync from scratch". Changing the username also starts a fresh index. The Mental Jukebox playlist field accepts a bare id, `spotify:playlist:` URI, or open.spotify.com link (an unrecognised value keeps the previous one). The "usually skipped" thresholds configure the minimum starts (default 5) and minimum skip rate % (default 60). Extended streaming history files can also be imported here (see below).
 
 ## Matching
 
@@ -55,7 +57,7 @@ retry in the sync block).
 | Surface | Status | Verified by |
 |---|---|---|
 | Last.fm `user.getRecentTracks` JSON contract — `body.recenttracks.track[]` entries with `artist['#text']`, `name`, `date.uts`; pagination via `@attr.totalPages` and `@attr.nowplaying` skip; error via `body.error` | verified | `scripts/lastfm-smoke.mjs` (live Last.fm API; needs `LASTFM_API_KEY`, not in CI) |
-| Pure logic — `normKey`, `looseKey`, `exactKey`, `parseTrack`, `mergeTracks`, `lookup`, `markerKind`, `formatTooltip`, `playerLabel`, `planCopy`, `copyName`, `batchUris`, `applyContains`, `toggleLiked`, `likedLabel`, `escapeHtml`, `trackIdsFromUris`, `planJukeboxAdd`, `jukeboxToast`, `fiberInfo`, `domTrackInfo`, `rowInfo`, `getLikedAnchor`, `checkScanWarnings` | verified | `node --test` in `test/` (`test/played-markers.test.js`, `test/playlist-copy.test.js`) |
+| Pure logic — `pagesToFetch`, `capMap`, `batchUris`, `applyContains`, `toggleLiked`, `likedLabel`, `escapeHtml`, `trackIdsFromUris`, `planCopy`, `copyName`, `parsePlaylistId`, `planJukeboxAdd`, `jukeboxToast`, `normKey`, `looseKey`, `exactKey`, `parseTrack`, `mergeTracks`, `lookup`, `markerKind`, `formatTooltip`, `playerLabel`, `classifyEntry`, `aggregateEntries`, `isUsuallySkipped`, `combineLast`, `combineMatch`, `importSummary`, `fiberInfo`, `domTrackInfo`, `rowInfo`, `getLikedAnchor`, `checkScanWarnings` | verified | `node --test` in `test/` (`test/played-markers.test.js`, `test/playlist-copy.test.js`, `test/security.test.js`, `test/no-secrets.test.js`, `test/docs-drift.test.js`) |
 
 No DOM selector, CSS theme variable, or LibraryAPI/Spicetify event name or shape is verifiable
 from CI; everything below is **guessed** from Spicetify/Spotify conventions and confirmed only in
@@ -110,7 +112,7 @@ the owner's live Spotify bundle.
 | `Menu.Item(name, action)` | `new Spicetify.Menu.Item(...)` | guessed | Profile-menu item |
 | `ContextMenu.Item(name, action, predicate)` | `new Spicetify.ContextMenu.Item(...)` | guessed | Right-click menu item |
 | `Keyboard.registerShortcut(opts, handler)` | `Spicetify.Keyboard.registerShortcut({ key, alt }, …)` | guessed | Global shortcut |
-| `LocalStorage.get/set(key)` | `Spicetify.LocalStorage` with `played-markers:` prefix | guessed | String store; keys: `user`, `apikey`, `days`, `jukebox` |
+| `LocalStorage.get/set(key)` | `Spicetify.LocalStorage` with `played-markers:` prefix | guessed | String store; keys: `user`, `apikey`, `days`, `jukebox`, `skipMinStarts`, `skipMinRate` |
 | `showNotification(msg, isError)` | `Spicetify.showNotification(m, !!err)` | guessed | Toast notification |
 
 ## Copy by last played
