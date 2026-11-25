@@ -4,6 +4,11 @@ const fs = require('node:fs');
 const path = require('node:path');
 const pm = require('../played-markers.js');
 
+function referencesIdentifier(contents, name) {
+  const escapedName = name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  return new RegExp(`\\b${escapedName}\\b`).test(contents);
+}
+
 test('README "Pure logic" row matches exported functions and test files', () => {
   const readme = fs.readFileSync(path.join(__dirname, '../README.md'), 'utf8');
   const pureLogicLine = readme.split('\n').find((line) => line.includes('Pure logic —'));
@@ -70,6 +75,12 @@ test('LocalStorage keys in played-markers.js are documented in README and projec
   }
 });
 
+test('identifier references do not match a longer identifier prefix', () => {
+  const contents = 'parsePlaylistId';
+  assert.equal(referencesIdentifier(contents, 'parsePlaylist'), false);
+  assert.equal(referencesIdentifier(contents, 'parsePlaylistId'), true);
+});
+
 test('every module.exports name is referenced in at least one other test file', () => {
   const testFiles = fs
     .readdirSync(path.join(__dirname))
@@ -82,7 +93,7 @@ test('every module.exports name is referenced in at least one other test file', 
   const exportNames = Object.keys(pm);
   for (const name of exportNames) {
     assert.ok(
-      otherTestContents.includes(name),
+      referencesIdentifier(otherTestContents, name),
       `Export "${name}" must be referenced in at least one other test file to guard against zombie exports`
     );
   }
