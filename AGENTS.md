@@ -58,3 +58,6 @@ Zero dependencies (Node ≥22). No network, secrets or Spotify needed. CI
 - GitHub Issues are the backlog.
 - Things that need a human: installing into Spotify and checking the dots, tooltips and
   settings modal in the live client after a change.
+
+## Finishing a task
+When you finish a build or any multi-step task, end your final message with a "Manual steps for the owner" section: a numbered list of anything Mike still has to do (commit, push, deploy, decide, test), or "None".
