@@ -454,7 +454,7 @@ function readSettings(form) {
     skipMinStarts: form.skipMinStarts,
     skipMinRate: form.skipMinRate,
     user: String(form.user || '').trim() || 'mkny13',
-    key: String(form.key || '').trim(),
+    apikey: String(form.key || '').trim(),
     days: form.days,
   };
   let warning = null;

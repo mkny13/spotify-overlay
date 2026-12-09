@@ -594,7 +594,8 @@ test('readSettings: jukebox, user and trimming', () => {
   assert.equal(readSettings({ ...base, user: '   ' }).values.user, 'mkny13');
   const trimmed = readSettings({ ...base, user: '  bob ', key: ' abc ' });
   assert.equal(trimmed.values.user, 'bob');
-  assert.equal(trimmed.values.key, 'abc');
+  assert.equal(trimmed.values.apikey, 'abc');
+  assert.ok(!('key' in trimmed.values));
   assert.equal(trimmed.values.days, '30');
 });
 test('syncMode', () => {
