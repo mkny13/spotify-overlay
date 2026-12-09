@@ -442,8 +442,43 @@ function capMap(map, max) {
   return map;
 }
 
+// Whether/how to show the skip marker: null = none, { solo } = marker, solo when no dot carries the tooltip.
+function skipMarkerPlan(skipped, kind) {
+  if (!skipped) return null;
+  return { solo: !kind };
+}
+
+// Raw settings-form strings -> values to store plus an optional warning. A bad jukebox id omits the key (keeps previous).
+function readSettings(form) {
+  const values = {
+    skipMinStarts: form.skipMinStarts,
+    skipMinRate: form.skipMinRate,
+    user: String(form.user || '').trim() || 'mkny13',
+    apikey: String(form.key || '').trim(),
+    days: form.days,
+  };
+  let warning = null;
+  const jb = String(form.jukebox || '').trim();
+  if (!jb) values.jukebox = JUKEBOX_DEFAULT_ID;
+  else {
+    const jid = parsePlaylistId(jb);
+    if (jid) values.jukebox = jid;
+    else warning = 'Jukebox playlist id not recognised; keeping the previous one';
+  }
+  return { values, warning };
+}
+
+// Which sync to run: a resumable full sync is pinned in meta.sync; no maxTs means nothing synced yet.
+function syncMode(meta) {
+  if (meta.sync) return 'full-resume';
+  return meta.maxTs ? 'incremental' : 'full-new';
+}
+
 if (typeof module !== 'undefined') {
   module.exports = {
+    skipMarkerPlan,
+    readSettings,
+    syncMode,
     pagesToFetch,
     capMap,
     batchUris,
@@ -648,8 +683,9 @@ if (typeof window !== 'undefined') {
     syncing = true;
     const dirty = new Set();
     try {
-      if (meta.sync || !meta.maxTs) { // full (or resumed) sync, pinned with `to` so page numbers stay stable
-        if (!meta.sync) {
+      const mode = syncMode(meta);
+      if (mode !== 'incremental') { // full (or resumed) sync, pinned with `to` so page numbers stay stable
+        if (mode === 'full-new') {
           const to = Math.floor(Date.now() / 1000);
           const first = await lfm({ to, page: 1 });
           const totalPages = parseInt(first['@attr']?.totalPages, 10) || 1;
@@ -750,10 +786,11 @@ if (typeof window !== 'undefined') {
   function resolveCell(row) {
     return (row.querySelector(TITLE) || row).closest('[role="gridcell"]') || row;
   }
+  function removeWithTip(el) { el._tippy && el._tippy.destroy(); el.remove(); }
   function jukeboxBadge(row, info) {
     const cell = resolveCell(row);
     let b = cell.querySelector(':scope .pm-jukebox-badge');
-    if (!jukeboxSet.has(info.uri)) { if (b) b.remove(); return; }
+    if (!jukeboxSet.has(info.uri)) { if (b) removeWithTip(b); return; }
     if (b) return;
     b = document.createElement('span'); b.className = 'pm-jukebox-badge'; b.textContent = 'MJ'; setTip(b, 'In Mike\'s Mental Jukebox');
     const t = cell.querySelector(TITLE);
@@ -766,14 +803,12 @@ if (typeof window !== 'undefined') {
     const agg = streams.get(info.uri), match = combineMatch(lookup(index, artist, title), agg), nowSec = Date.now() / 1000, kind = markerKind(match, nowSec, cfg.days);
     const skipped = isUsuallySkipped(agg, cfg.skipMinStarts, cfg.skipMinRate);
     let mark = cell.querySelector(':scope > .pm-skip');
-    if (skipped && !kind) { // no dot to carry the text, so the skip marker's own tooltip does
+    const plan = skipMarkerPlan(skipped, kind);
+    if (plan) {
       if (!mark) { mark = document.createElement('span'); mark.className = 'pm-skip'; mark.textContent = '\u293C'; cell.prepend(mark); }
-      mark.classList.add('pm-solo'); setTip(mark, skipText(agg));
-    } else if (skipped) {
-      if (!mark) { mark = document.createElement('span'); mark.className = 'pm-skip'; mark.textContent = '\u293C'; cell.prepend(mark); }
-      mark.classList.remove('pm-solo'); setTip(mark, skipText(agg));
-    } else if (mark) { mark._tippy && mark._tippy.destroy(); mark.remove(); }
-    if (!kind) { if (dot) { dot._tippy && dot._tippy.destroy(); dot.remove(); } return; }
+      mark.classList.toggle('pm-solo', plan.solo); setTip(mark, skipText(agg)); // solo: no dot to carry the text, so the marker's own tooltip does
+    } else if (mark) removeWithTip(mark);
+    if (!kind) { if (dot) removeWithTip(dot); return; }
     if (!dot) { dot = document.createElement('span'); cell.prepend(dot); }
     dot.className = 'pm-dot pm-' + kind;
     setTip(dot, formatTooltip(match, nowSec, cfg.days, { ...cfg.skipOpts, skip: false }));
@@ -926,7 +961,12 @@ if (typeof window !== 'undefined') {
       } catch (e) { log('import failed', e); st.textContent = 'Import failed: ' + (e && e.message || e) + (streamsMeta ? ' (previous import kept)' : ''); }
       finally { input.disabled = false; input.value = ''; }
     };
-    const save = () => { cfg.set('skipMinStarts', $('pm-skipstarts').value); cfg.set('skipMinRate', $('pm-skiprate').value); cfg.set('user', $('pm-user').value.trim() || 'mkny13'); cfg.set('apikey', $('pm-key').value.trim()); cfg.set('days', $('pm-days').value); const jb = $('pm-jukebox').value.trim(); if (!jb) cfg.set('jukebox', JUKEBOX_DEFAULT_ID); else { const jid = parsePlaylistId(jb); if (jid) cfg.set('jukebox', jid); else toast('Jukebox playlist id not recognised; keeping the previous one', true); } refreshJukebox(); notified = false; version++; schedule(); };
+    const save = () => {
+      const { values, warning } = readSettings({ user: $('pm-user').value, key: $('pm-key').value, days: $('pm-days').value, jukebox: $('pm-jukebox').value, skipMinStarts: $('pm-skipstarts').value, skipMinRate: $('pm-skiprate').value });
+      Object.keys(values).forEach((k) => cfg.set(k, values[k]));
+      if (warning) toast(warning, true);
+      refreshJukebox(); notified = false; version++; schedule();
+    };
     $('pm-save').onclick = () => { save(); sync(); Spicetify.PopupModal.hide(); };
     $('pm-reset').onclick = async () => { save(); if (syncing) return toast('Played markers: a sync is running, try again shortly', true); await wipe(); version++; schedule(); sync(); Spicetify.PopupModal.hide(); };
     Spicetify.PopupModal.display({ title: 'Played markers settings', content: el });
@@ -1014,16 +1054,14 @@ if (typeof window !== 'undefined') {
   refreshJukebox();
   setInterval(sync, 10 * 60 * 1000);
   setInterval(refreshJukebox, 30 * 1000);
-  if (typeof document !== 'undefined') {
-    document.addEventListener('visibilitychange', () => {
-      if (document.visibilityState === 'visible') {
-        const now = Date.now();
-        if (now - lastJukeboxRefresh > 10 * 1000) {
-          refreshJukebox();
-        }
+  document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState === 'visible') {
+      const now = Date.now();
+      if (now - lastJukeboxRefresh > 10 * 1000) {
+        refreshJukebox();
       }
-    });
-  }
+    }
+  });
   log('ready;', index.size, 'keys');
 })();
 }

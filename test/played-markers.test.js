@@ -1,6 +1,6 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const { normKey, looseKey, exactKey, parseTrack, mergeTracks, lookup, markerKind, formatTooltip, playerLabel, planJukeboxAdd, jukeboxToast, JUKEBOX_DEFAULT_ID, pagesToFetch, capMap } = require('../played-markers.js');
+const { normKey, looseKey, exactKey, parseTrack, mergeTracks, lookup, markerKind, formatTooltip, playerLabel, planJukeboxAdd, jukeboxToast, JUKEBOX_DEFAULT_ID, pagesToFetch, capMap, skipMarkerPlan, readSettings, syncMode } = require('../played-markers.js');
 
 const same = (a, b) => assert.equal(normKey(...a), normKey(...b), `${a} vs ${b}`);
 const differ = (a, b) => assert.notEqual(normKey(...a), normKey(...b), `${a} vs ${b}`);
@@ -574,4 +574,32 @@ test('capMap: under cap unchanged, over cap removes oldest and keeps newest', ()
   m3.set('z', 30);
   capMap(m3, 2);
   assert.deepEqual([...m3], [['y', 20], ['z', 30]]);
+});
+
+test('skipMarkerPlan: all four combinations', () => {
+  assert.equal(skipMarkerPlan(false, null), null);
+  assert.equal(skipMarkerPlan(false, 'recent'), null);
+  assert.deepEqual(skipMarkerPlan(true, null), { solo: true });
+  assert.deepEqual(skipMarkerPlan(true, 'recent'), { solo: false });
+});
+test('readSettings: jukebox, user and trimming', () => {
+  const base = { user: 'bob', key: 'k', days: '30', jukebox: '', skipMinStarts: '5', skipMinRate: '60' };
+  assert.equal(readSettings(base).values.jukebox, JUKEBOX_DEFAULT_ID);
+  assert.equal(readSettings(base).warning, null);
+  const url = readSettings({ ...base, jukebox: 'https://open.spotify.com/playlist/1mdo4WRTdwQURmqxy0EhxX?si=abc' });
+  assert.equal(url.values.jukebox, '1mdo4WRTdwQURmqxy0EhxX');
+  const bad = readSettings({ ...base, jukebox: 'not a playlist!!' });
+  assert.ok(!('jukebox' in bad.values));
+  assert.match(bad.warning, /Jukebox playlist id not recognised; keeping the previous one/);
+  assert.equal(readSettings({ ...base, user: '   ' }).values.user, 'mkny13');
+  const trimmed = readSettings({ ...base, user: '  bob ', key: ' abc ' });
+  assert.equal(trimmed.values.user, 'bob');
+  assert.equal(trimmed.values.apikey, 'abc');
+  assert.ok(!('key' in trimmed.values));
+  assert.equal(trimmed.values.days, '30');
+});
+test('syncMode', () => {
+  assert.equal(syncMode({ sync: null, maxTs: 0 }), 'full-new');
+  assert.equal(syncMode({ sync: { to: 1, totalPages: 3, done: [1] }, maxTs: 5 }), 'full-resume');
+  assert.equal(syncMode({ sync: null, maxTs: 123 }), 'incremental');
 });
