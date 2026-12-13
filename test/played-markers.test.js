@@ -1,6 +1,6 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const { normKey, looseKey, exactKey, parseTrack, mergeTracks, lookup, markerKind, formatTooltip, playerLabel, planJukeboxAdd, jukeboxToast, JUKEBOX_DEFAULT_ID, pagesToFetch, capMap, skipMarkerPlan, readSettings, syncMode, lbPage, sourceChange, LB_COUNT } = require('../played-markers.js');
+const { normKey, looseKey, exactKey, parseTrack, mergeTracks, lookup, markerKind, formatTooltip, playerLabel, planJukeboxAdd, jukeboxToast, JUKEBOX_DEFAULT_ID, pagesToFetch, capMap, skipMarkerPlan, readSettings, syncMode, lbPage, sourceChange, LB_COUNT, isSourceStale, formatSyncStatus } = require('../played-markers.js');
 
 const same = (a, b) => assert.equal(normKey(...a), normKey(...b), `${a} vs ${b}`);
 const differ = (a, b) => assert.notEqual(normKey(...a), normKey(...b), `${a} vs ${b}`);
@@ -667,4 +667,80 @@ test('readSettings: source and ListenBrainz username', () => {
   assert.equal(readSettings({ ...base, source: 'bogus' }).values.source, 'listenbrainz');
   assert.equal(readSettings({ ...base, lbUser: '  lbbob ' }).values.lbUser, 'lbbob');
   assert.equal(readSettings(base).values.lbUser, '');
+});
+
+test('isSourceStale', () => {
+  const now = 1700000000;
+  const h = 3600;
+  // Stale when playing and newest listen > staleHours old
+  assert.equal(isSourceStale({ newestListenTs: now - 3 * h - 1, isPlaying: true, lastPlayAt: 0, nowSec: now, staleHours: 3 }), true);
+  // Boundary: exactly staleHours * 3600 is not stale
+  assert.equal(isSourceStale({ newestListenTs: now - 3 * h, isPlaying: true, lastPlayAt: 0, nowSec: now, staleHours: 3 }), false);
+  // Stale when paused recently (within 30 min)
+  assert.equal(isSourceStale({ newestListenTs: now - 4 * h, isPlaying: false, lastPlayAt: now - 1800, nowSec: now, staleHours: 3 }), true);
+  // Not stale when lastPlayAt was more than 30 min ago and not playing
+  assert.equal(isSourceStale({ newestListenTs: now - 4 * h, isPlaying: false, lastPlayAt: now - 1801, nowSec: now, staleHours: 3 }), false);
+  // Not stale when never played
+  assert.equal(isSourceStale({ newestListenTs: now - 4 * h, isPlaying: false, lastPlayAt: 0, nowSec: now, staleHours: 3 }), false);
+  // Disabled when staleHours <= 0 or invalid
+  assert.equal(isSourceStale({ newestListenTs: now - 10 * h, isPlaying: true, lastPlayAt: now, nowSec: now, staleHours: 0 }), false);
+  assert.equal(isSourceStale({ newestListenTs: now - 10 * h, isPlaying: true, lastPlayAt: now, nowSec: now, staleHours: -1 }), false);
+  // Not stale when newestListenTs is missing/0
+  assert.equal(isSourceStale({ newestListenTs: 0, isPlaying: true, lastPlayAt: now, nowSec: now, staleHours: 3 }), false);
+});
+
+test('formatSyncStatus', () => {
+  const now = 1700000000;
+  const ok = formatSyncStatus({ lastSyncedAt: now - 300, newestListenTs: now - 7200, lastError: null, nowSec: now, stale: false, staleHours: 3 });
+  assert.match(ok.indicator, /Synced 5m ago/);
+  assert.match(ok.indicator, /Newest listen 2h ago/);
+  assert.doesNotMatch(ok.indicator, /error/i);
+  assert.doesNotMatch(ok.indicator, /stale/i);
+  assert.match(ok.modalText, /Last synced: 5m ago/);
+  assert.match(ok.modalText, /Newest listen: 2h ago/);
+
+  const never = formatSyncStatus({ lastSyncedAt: 0, newestListenTs: 0, lastError: null, nowSec: now, stale: false, staleHours: 3 });
+  assert.match(never.indicator, /Synced never/);
+  assert.match(never.indicator, /Newest listen none/);
+
+  const errAndStale = formatSyncStatus({
+    lastSyncedAt: now - 600,
+    newestListenTs: now - 4 * 3600,
+    lastError: { message: 'ListenBrainz 503', at: now - 120 },
+    nowSec: now,
+    stale: true,
+    staleHours: 3,
+  });
+  assert.match(errAndStale.indicator, /ListenBrainz 503/);
+  assert.match(errAndStale.indicator, /stale/i);
+  assert.match(errAndStale.modalText, /Last error \(2m ago\): ListenBrainz 503/);
+  assert.match(errAndStale.modalText, /> 3h old/);
+});
+
+test('playerLabel with syncStatus', () => {
+  const now = Date.UTC(2026, 9, 10, 12) / 1000;
+  const syncOk = formatSyncStatus({ lastSyncedAt: now - 120, newestListenTs: now - 3600, lastError: null, nowSec: now, stale: false, staleHours: 3 });
+  const played = playerLabel({ last: now - 60, count: 1 }, now, 30, {}, syncOk);
+  assert.equal(played.short, 'played today');
+  assert.equal(played.stale, false);
+  assert.match(played.tooltip, /Last played 10 Oct 2026 \(today\) · 1 play/);
+  assert.match(played.tooltip, /Synced 2m ago · Newest listen 1h ago/);
+
+  const syncStale = formatSyncStatus({ lastSyncedAt: now - 120, newestListenTs: now - 5 * 3600, lastError: null, nowSec: now, stale: true, staleHours: 3 });
+  const neverStale = playerLabel(null, now, 30, {}, syncStale);
+  assert.equal(neverStale.short, 'never played');
+  assert.equal(neverStale.stale, true);
+  assert.match(neverStale.tooltip, /^Never played\n/);
+  assert.match(neverStale.tooltip, /stale/i);
+});
+
+test('readSettings: staleHours', () => {
+  const base = { user: 'bob', key: 'k', days: '30', jukebox: '', skipMinStarts: '5', skipMinRate: '60' };
+  assert.equal(readSettings(base).values.staleHours, 3);
+  assert.equal(readSettings({ ...base, staleHours: '' }).values.staleHours, 3);
+  assert.equal(readSettings({ ...base, staleHours: '0' }).values.staleHours, 3);
+  assert.equal(readSettings({ ...base, staleHours: '-2' }).values.staleHours, 3);
+  assert.equal(readSettings({ ...base, staleHours: 'abc' }).values.staleHours, 3);
+  assert.equal(readSettings({ ...base, staleHours: ' 6 ' }).values.staleHours, 6);
+  assert.equal(readSettings({ ...base, staleHours: '1.5' }).values.staleHours, 1.5);
 });
