@@ -62,7 +62,7 @@ retry in the sync block).
 | Surface | Status | Verified by |
 |---|---|---|
 | Last.fm `user.getRecentTracks` JSON contract — `body.recenttracks.track[]` entries with `artist['#text']`, `name`, `date.uts`; pagination via `@attr.totalPages` and `@attr.nowplaying` skip; error via `body.error` | verified | `scripts/lastfm-smoke.mjs` (live Last.fm API; needs `LASTFM_API_KEY`, not in CI) |
-| Pure logic — `pagesToFetch`, `capMap`, `batchUris`, `applyContains`, `toggleLiked`, `likedLabel`, `escapeHtml`, `trackIdsFromUris`, `planCopy`, `copyName`, `parsePlaylistId`, `planJukeboxAdd`, `jukeboxToast`, `normKey`, `looseKey`, `exactKey`, `parseTrack`, `mergeTracks`, `lookup`, `markerKind`, `formatTooltip`, `playerLabel`, `isSourceStale`, `formatSyncStatus`, `classifyEntry`, `aggregateEntries`, `isUsuallySkipped`, `combineLast`, `combineMatch`, `importSummary`, `fiberInfo`, `domTrackInfo`, `rowInfo`, `getLikedAnchor`, `checkScanWarnings`, `skipMarkerPlan`, `readSettings`, `syncMode`, `lbPage`, `sourceChange`, `playlistEntry`, `planPlaylistRefresh`, `findInPlaylists`, `normalizeSpotifyTrackUri`, `parseListenMbid`, `mergeMbids`, `resolveMbidForUri`, `needsIsrcResolution`, `mbNextSlot`, `parseIsrcResponse` | verified | `node --test` in `test/` (`test/played-markers.test.js`, `test/playlist-copy.test.js`, `test/in-playlists.test.js`, `test/security.test.js`, `test/no-secrets.test.js`, `test/docs-drift.test.js`) |
+| Pure logic — `pagesToFetch`, `capMap`, `batchUris`, `applyContains`, `toggleLiked`, `likedLabel`, `escapeHtml`, `trackIdsFromUris`, `planCopy`, `copyName`, `parsePlaylistId`, `planJukeboxAdd`, `jukeboxToast`, `normKey`, `looseKey`, `exactKey`, `parseTrack`, `mergeTracks`, `lookup`, `markerKind`, `formatTooltip`, `playerLabel`, `isSourceStale`, `formatSyncStatus`, `classifyEntry`, `aggregateEntries`, `isUsuallySkipped`, `combineLast`, `combineMatch`, `importSummary`, `fiberInfo`, `domTrackInfo`, `rowInfo`, `getLikedAnchor`, `checkScanWarnings`, `skipMarkerPlan`, `readSettings`, `syncMode`, `lbPage`, `sourceChange`, `playlistEntry`, `planPlaylistRefresh`, `findInPlaylists`, `normalizeSpotifyTrackUri`, `parseListenMbid`, `mergeMbids`, `resolveMbidForUri`, `needsIsrcResolution`, `mbNextSlot`, `parseIsrcResponse`, `isUnheard`, `selectUnheard`, `unheardButtonLabel` | verified | `node --test` in `test/` (`test/played-markers.test.js`, `test/playlist-copy.test.js`, `test/in-playlists.test.js`, `test/unheard-filter.test.js`, `test/security.test.js`, `test/no-secrets.test.js`, `test/docs-drift.test.js`) |
 
 No DOM selector, CSS theme variable, or LibraryAPI/Spicetify event name or shape is verifiable
 from CI; everything below is **guessed** from Spicetify/Spotify conventions and confirmed only in
@@ -84,6 +84,7 @@ the owner's live Spotify bundle.
 | `[data-testid="now-playing-track-link"]`, `.main-trackInfo-trackName a`, `[data-testid="context-item-link-artist"] + * a` | guessed | Currently-playing track title (`PLAYER_TITLE`) |
 | `__reactFiber$<suffix>` (element property) | guessed | React fiber walk to read `uri`/`item.uri` and `dragMetadata.name` |
 | `.main-buttons-button`, `.main-button-primary`, `.main-button-secondary` | guessed | Settings / copy-modal buttons |
+| `.main-actionBar-ActionBarRow`, `[data-testid="action-bar-row"]` | guessed | Playlist/album action bar for the "Hide played" toggle button (`ACTION_BAR`) |
 
 **CSS theme variables** (all guessed):
 
@@ -111,6 +112,9 @@ the owner's live Spotify bundle.
 | `RootlistAPI.createPlaylist(name, opts)` | `RootlistAPI.createPlaylist(name, { before: 'start' })` | guessed | Playlist URI |
 | `CosmosAsync.get(url)` | `CosmosAsync.get('https://api.spotify.com/v1/tracks?ids=...')` | guessed | `{ tracks: [{ name, artists[0].name }] }` |
 | `CosmosAsync.get(url)` | `/v1/me`, `/v1/me/playlists?limit=50` (In playlists) | guessed | `{ id }`; `{ items: [{ uri, name, owner.id, snapshot_id }], next }` |
+| `CosmosAsync.get(url)` | `/v1/albums/<id>/tracks?limit=50` (following `next`) | guessed | `{ items: [{ uri, name, artists[0].name }], next }` |
+| `Spicetify.addToQueue(items)` / `Platform.PlayerAPI.addToQueue(items)` | `addToQueue(uris.map(u => ({ uri: u })))` | guessed | Promise; queues track URIs without modifying playlists |
+| `Platform.History.location` / `listen(cb)` | `History.location.pathname`, `History.listen(...)` | guessed | Current route pathname and navigation listener |
 | `Platform.History.push(path)` | `History.push('/playlist/<id>')` (In playlists link) | guessed | Navigates the client |
 | `Player.addEventListener('songchange')` | `Player.addEventListener('songchange', capturePlayerEntry)` | guessed | Fires on track change |
 | `Player.data.item` | Read `item.uri`, `item.name`, `item.artists[0].name` | guessed | `{ uri, name, artists[0].name }` |
@@ -132,6 +136,10 @@ Track lists are cached in IndexedDB. Each lookup lists your playlists with their
 ## Copy by last played
 
 Right-click a playlist (or Liked Songs) -> "Copy by last played…". A modal lets you filter (all / not played in N days / never played / played within N days) and sort (keep order / least recently played / most recently played / play count), shows a live preview ("34 of 212 tracks match"), and creates a **new** playlist with an editable name. The source playlist is never modified. It works entirely from the local index, with no Last.fm calls; if the scrobble history is still syncing the modal warns that results may be incomplete but still lets you create. Local files and episodes are skipped.
+
+## Unheard filter
+
+On playlist and album pages, a **"Hide played"** button in the action bar hides tracklist rows that match a song in the local index (`.pm-row-hidden`) and updates to **"Show all (N hidden)"**; clicking it again restores all rows, and navigating to another route resets the toggle. Right-clicking a playlist or album also offers **"Queue unheard tracks"**, which fetches the container's track list once, filters to never-played `spotify:track:` URIs using the local index, and adds them to Spotify's play queue without modifying the source playlist.
 
 ## Import Spotify streaming history (optional)
 

@@ -394,6 +394,26 @@ function copyName(sourceName, opts) {
   return `${sourceName} (${label}${suffix})`;
 }
 
+// ----- Unheard filter & queue: pure helpers -----
+function isUnheard(index, artist, title) {
+  return !asMatch(lookup(index, artist, title)).song;
+}
+
+function selectUnheard(tracks, index) {
+  const list = tracks || [];
+  const uris = [];
+  let skipped = 0;
+  for (const t of list) {
+    if (!t || typeof t.uri !== 'string' || !t.uri.startsWith('spotify:track:')) { skipped++; continue; }
+    if (isUnheard(index, t.artist, t.title)) uris.push(t.uri);
+  }
+  return { uris, unheardCount: uris.length, total: list.length, skipped };
+}
+
+function unheardButtonLabel(hidden, hiddenCount) {
+  return hidden ? `Show all (${hiddenCount ?? 0} hidden)` : 'Hide played';
+}
+
 // ----- Liked Songs heart: pure helpers -----
 function batchUris(uris, size = 50, cache = new Map()) { // dedupe, skip cached, chunk
   const seen = new Set(), todo = [];
@@ -757,6 +777,9 @@ if (typeof module !== 'undefined') {
     needsIsrcResolution,
     mbNextSlot,
     parseIsrcResponse,
+    isUnheard,
+    selectUnheard,
+    unheardButtonLabel,
   };
 }
 
@@ -1077,7 +1100,10 @@ if (typeof window !== 'undefined') {
     .pm-jukebox-badge{display:inline-block;margin-left:6px;padding:0 5px;border-radius:3px;font-size:10px;line-height:14px;background:var(--spice-button,#1ed760);color:var(--spice-main,#000);vertical-align:middle;}
     .pm-player-info{font-size:11px;color:var(--spice-subtext);margin-left:8px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;max-width:170px;}
     .pm-player-info.pm-never{opacity:.55;font-style:italic;}
-    .pm-player-info.pm-stale::before{content:"\u26A0\u00A0";opacity:.65;}`;
+    .pm-player-info.pm-stale::before{content:"\u26A0\u00A0";opacity:.65;}
+    .pm-row-hidden{display:none !important;}
+    .pm-unheard-btn{background:transparent;border:1px solid var(--spice-subtext,#a7a7a7);color:var(--spice-text,#fff);border-radius:999px;padding:4px 12px;font-size:12px;font-weight:600;cursor:pointer;margin-left:8px;white-space:nowrap;}
+    .pm-unheard-btn.pm-active{border-color:var(--spice-button,#1ed760);color:var(--spice-button,#1ed760);}`;
   document.head.appendChild(style);
 
   const metaCache = new Map(); // uri -> {artist,title,isrc}
@@ -1372,11 +1398,50 @@ if (typeof window !== 'undefined') {
   } catch (e) { log('library events unavailable', e); }
   setInterval(() => { likedCache.clear(); version++; schedule(); }, 60 * 1000); // fallback re-check
 
+  const ACTION_BAR = '.main-actionBar-ActionBarRow, [data-testid="action-bar-row"]';
+  const currentPath = () => (Spicetify.Platform && Spicetify.Platform.History && Spicetify.Platform.History.location && Spicetify.Platform.History.location.pathname) || location.pathname || '';
+  const isFilterableRoute = (p) => /^\/(?:playlist|album)\//.test(p);
+  let hidePlayed = false, lastRoute = currentPath();
+  if (Spicetify.Platform && Spicetify.Platform.History && typeof Spicetify.Platform.History.listen === 'function') {
+    Spicetify.Platform.History.listen((loc) => {
+      const next = (loc && loc.pathname) || currentPath();
+      if (next !== lastRoute) { lastRoute = next; hidePlayed = false; schedule(); }
+    });
+  }
+  function rowArtistTitle(row, info) {
+    const title = (row.querySelector(TITLE) || {}).textContent || (info && info.name);
+    const artist = (row.querySelector('a[href*="/artist/"]') || {}).textContent;
+    if (title && artist) return { artist, title };
+    const cached = info && metaCache.get(info.uri);
+    return cached && cached.artist && cached.title ? cached : null;
+  }
+  function updateUnheardButton(active, hiddenCount) {
+    if (!active) {
+      document.querySelectorAll('.pm-unheard-btn').forEach((b) => b.remove());
+      return;
+    }
+    const bar = document.querySelector(ACTION_BAR);
+    if (!bar) return;
+    let btn = bar.querySelector('.pm-unheard-btn');
+    if (!btn) {
+      btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'pm-unheard-btn';
+      btn.addEventListener('click', () => { hidePlayed = !hidePlayed; scan(); });
+      bar.appendChild(btn);
+    }
+    const label = unheardButtonLabel(hidePlayed, hiddenCount);
+    if (btn.textContent !== label) btn.textContent = label;
+    btn.classList.toggle('pm-active', hidePlayed);
+  }
+
   let warned = false, pending = false, playerWarned = false;
   const scanWarnState = { noRows: false, noUris: false };
   async function scan() {
     pending = false;
     try {
+      const route = currentPath();
+      if (route !== lastRoute) { lastRoute = route; hidePlayed = false; }
       const rows = [...document.querySelectorAll(ROW)].filter((r) => !r.parentElement.closest(ROW));
       const todo = [];
       const infos = rows.map(rowInfo);
@@ -1398,6 +1463,19 @@ if (typeof window !== 'undefined') {
         await resolveMeta(todo.map((t) => t.info.uri));
         todo.forEach(({ row, info }) => { const m = metaCache.get(info.uri); if (m) decorate(row, info, m.artist, m.title); });
       }
+      const filterActive = isFilterableRoute(route);
+      let hiddenCount = 0;
+      for (const row of rows) {
+        let shouldHide = false;
+        if (filterActive && hidePlayed) {
+          const info = rowInfo(row);
+          const meta = info && rowArtistTitle(row, info);
+          if (meta && !isUnheard(index, meta.artist, meta.title)) shouldHide = true;
+        }
+        row.classList.toggle('pm-row-hidden', shouldHide);
+        if (shouldHide) hiddenCount++;
+      }
+      updateUnheardButton(filterActive, hiddenCount);
     } catch (e) { if (!warned) { warned = true; log('row decoration failed (selectors changed?)', e); } }
     try { updatePlayerBar(); } catch (e) { if (!playerWarned) { playerWarned = true; log('player bar decoration failed (selectors changed?)', e); } }
   }
@@ -1526,6 +1604,52 @@ if (typeof window !== 'undefined') {
   if (Spicetify.ContextMenu && Spicetify.ContextMenu.Item && Spicetify.PopupModal) {
     new Spicetify.ContextMenu.Item('Copy by last played…', startCopy, (uris) => !!uris && uris.length === 1 && typeof uris[0] === 'string' && (isLikedUri(uris[0]) || isPlaylistUri(uris[0])), undefined, false).register();
   } else log('ContextMenu/PopupModal unavailable; "Copy by last played" not registered');
+
+  // ----- Queue unheard tracks: context menu on playlist/album -> local index filter -> Spicetify queue (never modifies source) -----
+  const isAlbumUri = (u) => /^spotify:album:/.test(u);
+  async function loadContainerTracks(uri) {
+    if (isPlaylistUri(uri)) {
+      const c = await Spicetify.Platform.PlaylistAPI.getContents(uri);
+      return ((c && c.items) || []).map(toCopyTrack);
+    }
+    const id = uri.split(':').pop();
+    const tracks = [];
+    let url = `https://api.spotify.com/v1/albums/${encodeURIComponent(id)}/tracks?limit=50`;
+    while (url) {
+      const r = await Spicetify.CosmosAsync.get(url);
+      ((r && r.items) || []).forEach((i) => tracks.push(toCopyTrack(i)));
+      url = r && r.next;
+    }
+    return tracks;
+  }
+  async function queueUnheard(uris) {
+    const uri = uris && uris[0];
+    if (!uri) return;
+    try {
+      const tracks = await loadContainerTracks(uri);
+      const plan = selectUnheard(tracks, index);
+      if (!plan.uris.length) {
+        toast(`Played markers: all ${plan.total - plan.skipped} tracks already played`);
+        return;
+      }
+      const items = plan.uris.map((u) => ({ uri: u }));
+      if (typeof Spicetify.addToQueue === 'function') {
+        await Spicetify.addToQueue(items);
+      } else if (Spicetify.Platform && Spicetify.Platform.PlayerAPI && typeof Spicetify.Platform.PlayerAPI.addToQueue === 'function') {
+        await Spicetify.Platform.PlayerAPI.addToQueue(items);
+      } else {
+        throw new Error('addToQueue unavailable');
+      }
+      const suffix = plan.skipped ? ` (${plan.skipped} non-track skipped)` : '';
+      toast(`Played markers: queued ${plan.unheardCount} of ${plan.total - plan.skipped} unheard tracks${suffix}`);
+    } catch (e) {
+      log('queue unheard failed', e);
+      toast('Played markers: could not queue unheard tracks (' + (e && e.message || e) + ')', true);
+    }
+  }
+  if (Spicetify.ContextMenu && Spicetify.ContextMenu.Item) {
+    new Spicetify.ContextMenu.Item('Queue unheard tracks', queueUnheard, (uris) => !!uris && uris.length === 1 && typeof uris[0] === 'string' && (isPlaylistUri(uris[0]) || isAlbumUri(uris[0])), undefined, false).register();
+  } else log('ContextMenu unavailable; "Queue unheard tracks" not registered');
 
   // ----- In playlists…: which of my playlists (owned + followed) contain a track. Read-only. -----
   // Track lists are cached in the 'meta' store under 'pl:<playlist uri>' -> {uri, name, owned, snapshot, entries}.

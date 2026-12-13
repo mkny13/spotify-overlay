@@ -1,0 +1,53 @@
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const { mergeTracks, isUnheard, selectUnheard, unheardButtonLabel } = require('../played-markers.js');
+
+const NOW = 1_700_000_000;
+const raw = (artist, name, uts = NOW - 86400) => ({ artist: { '#text': artist }, name, date: { uts: String(uts) } });
+const build = (...entries) => { const idx = new Map(); mergeTracks(idx, entries, NOW); return idx; };
+
+test('isUnheard: never played, exact match, and song-level match across remaster/live variants', () => {
+  const idx = build(raw('Radiohead', 'Creep'), raw('The Beatles', 'Help! - Remastered 2009'));
+  assert.equal(isUnheard(idx, 'Radiohead', 'Paranoid Android'), true);
+  assert.equal(isUnheard(idx, 'Radiohead', 'Creep'), false);
+  // Song-level match across remaster / live variants
+  assert.equal(isUnheard(idx, 'Radiohead', 'Creep - Live'), false);
+  assert.equal(isUnheard(idx, 'Radiohead', 'Creep (2021 Remaster)'), false);
+  assert.equal(isUnheard(idx, 'The Beatles', 'Help!'), false);
+  // Empty index
+  assert.equal(isUnheard(new Map(), 'Radiohead', 'Creep'), true);
+});
+
+test('selectUnheard: filters to unheard spotify:track: URIs, preserves order, skips non-tracks, does not mutate', () => {
+  const idx = build(raw('Artist A', 'Song A'), raw('Artist C', 'Song C - Remastered'));
+  const tracks = [
+    { uri: 'spotify:track:1', artist: 'Artist A', title: 'Song A' },
+    { uri: 'spotify:track:2', artist: 'Artist B', title: 'Song B' },
+    { uri: 'spotify:local:x:y:z:1', artist: 'Artist X', title: 'Local' },
+    { uri: 'spotify:track:3', artist: 'Artist C', title: 'Song C (Live)' },
+    { uri: 'spotify:episode:ep1', artist: 'Pod', title: 'Ep 1' },
+    { uri: 'spotify:track:4', artist: 'Artist D', title: 'Song D' },
+  ];
+  const snapshot = tracks.map((t) => ({ ...t }));
+  const res = selectUnheard(tracks, idx);
+  assert.deepEqual(res, {
+    uris: ['spotify:track:2', 'spotify:track:4'],
+    unheardCount: 2,
+    total: 6,
+    skipped: 2,
+  });
+  assert.deepEqual(tracks, snapshot);
+});
+
+test('selectUnheard: handles empty and nullish inputs', () => {
+  const idx = new Map();
+  assert.deepEqual(selectUnheard([], idx), { uris: [], unheardCount: 0, total: 0, skipped: 0 });
+  assert.deepEqual(selectUnheard(null, idx), { uris: [], unheardCount: 0, total: 0, skipped: 0 });
+});
+
+test('unheardButtonLabel: returns Hide played when not hidden, Show all (N hidden) when hidden', () => {
+  assert.equal(unheardButtonLabel(false, 0), 'Hide played');
+  assert.equal(unheardButtonLabel(false, 5), 'Hide played');
+  assert.equal(unheardButtonLabel(true, 12), 'Show all (12 hidden)');
+  assert.equal(unheardButtonLabel(true, 0), 'Show all (0 hidden)');
+});
