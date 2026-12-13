@@ -1,6 +1,6 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const { normKey, looseKey, exactKey, parseTrack, mergeTracks, lookup, markerKind, formatTooltip, playerLabel, planJukeboxAdd, jukeboxToast, JUKEBOX_DEFAULT_ID, pagesToFetch, capMap, skipMarkerPlan, readSettings, syncMode, lbPage, sourceChange, LB_COUNT, isSourceStale, formatSyncStatus } = require('../played-markers.js');
+const { normKey, looseKey, exactKey, parseTrack, mergeTracks, lookup, markerKind, formatTooltip, playerLabel, planJukeboxAdd, jukeboxToast, JUKEBOX_DEFAULT_ID, pagesToFetch, capMap, skipMarkerPlan, readSettings, syncMode, lbPage, sourceChange, LB_COUNT, isSourceStale, formatSyncStatus, normalizeSpotifyTrackUri, parseListenMbid, mergeMbids, resolveMbidForUri, needsIsrcResolution, mbNextSlot, parseIsrcResponse } = require('../played-markers.js');
 
 const same = (a, b) => assert.equal(normKey(...a), normKey(...b), `${a} vs ${b}`);
 const differ = (a, b) => assert.notEqual(normKey(...a), normKey(...b), `${a} vs ${b}`);
@@ -743,4 +743,152 @@ test('readSettings: staleHours', () => {
   assert.equal(readSettings({ ...base, staleHours: 'abc' }).values.staleHours, 3);
   assert.equal(readSettings({ ...base, staleHours: ' 6 ' }).values.staleHours, 6);
   assert.equal(readSettings({ ...base, staleHours: '1.5' }).values.staleHours, 1.5);
+});
+
+// ----- MusicBrainz recording ID (MBID) matching -----
+const MBID_1 = '11111111-2222-3333-4444-555555555555';
+const MBID_2 = 'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee';
+const SP_ID_1 = '4uLU6hMCjMI75M1A2tKUQC';
+const SP_URI_1 = `spotify:track:${SP_ID_1}`;
+
+test('normalizeSpotifyTrackUri handles URLs, URIs, bare IDs, and invalid inputs', () => {
+  assert.equal(normalizeSpotifyTrackUri(`https://open.spotify.com/track/${SP_ID_1}?si=abc`), SP_URI_1);
+  assert.equal(normalizeSpotifyTrackUri(`https://open.spotify.com/intl-es/track/${SP_ID_1}`), SP_URI_1);
+  assert.equal(normalizeSpotifyTrackUri(SP_URI_1), SP_URI_1);
+  assert.equal(normalizeSpotifyTrackUri(` ${SP_ID_1} `), SP_URI_1);
+  assert.equal(normalizeSpotifyTrackUri('https://open.spotify.com/album/4uLU6hMCjMI75M1A2tKUQC'), null);
+  assert.equal(normalizeSpotifyTrackUri('spotify:episode:4uLU6hMCjMI75M1A2tKUQC'), null);
+  assert.equal(normalizeSpotifyTrackUri('too-short'), null);
+  assert.equal(normalizeSpotifyTrackUri(null), null);
+});
+
+test('parseListenMbid extracts recording_mbid and normalized spotify_id', () => {
+  const full = listen(1700000000, 'Artist', 'Waiting', {
+    mbid_mapping: { recording_mbid: ` ${MBID_1.toUpperCase()} ` },
+    additional_info: { spotify_id: `https://open.spotify.com/track/${SP_ID_1}?si=xyz` },
+  });
+  assert.deepEqual(parseListenMbid(full), { mbid: MBID_1, spotifyUri: SP_URI_1, ts: 1700000000 });
+
+  const noSpotify = listen(1700000010, 'Artist', 'Waiting', {
+    mbid_mapping: { recording_mbid: MBID_2 },
+  });
+  assert.deepEqual(parseListenMbid(noSpotify), { mbid: MBID_2, spotifyUri: null, ts: 1700000010 });
+
+  assert.equal(parseListenMbid(listen(1700000020, 'Artist', 'No MBID')), null);
+  assert.equal(parseListenMbid(listen(0, 'Artist', 'Bad TS', { mbid_mapping: { recording_mbid: MBID_1 } })), null);
+});
+
+test('mergeMbids counts plays, prunes horizon, and maps spotify_id -> mbid', () => {
+  const mbids = new Map();
+  const spotifyMbids = new Map();
+  const now = 1700000000;
+  const oldTs = now - 400 * 86400;
+  const recentTs = now - 5 * 86400;
+  const res = mergeMbids(mbids, [
+    listen(oldTs, 'A', 'Waiting', { mbid_mapping: { recording_mbid: MBID_1 } }),
+    listen(recentTs, 'A', 'Waiting', {
+      mbid_mapping: { recording_mbid: MBID_1 },
+      additional_info: { spotify_id: `https://open.spotify.com/track/${SP_ID_1}` },
+    }),
+    listen(now - 10, 'B', 'Other'), // no MBID
+  ], spotifyMbids, now);
+
+  assert.equal(res.added, 2);
+  assert.ok(res.dirtyMbids.has(MBID_1));
+  assert.ok(res.dirtySpotify.has(SP_URI_1));
+  assert.equal(spotifyMbids.get(SP_URI_1), MBID_1);
+  assert.deepEqual(mbids.get(MBID_1), { last: recentTs, count: 2, recent: [recentTs] });
+});
+
+test('lookup falls back to MBID when title keys miss, and keeps title-key priority', () => {
+  const idx = new Map();
+  const mbids = new Map();
+  const now = 1700000000;
+  const lbListen = listen(now - 86400, 'Phish', 'Waiting', {
+    mbid_mapping: { recording_mbid: MBID_1 },
+  });
+  mergeTracks(idx, [lbListen], now);
+  mergeMbids(mbids, [lbListen], null, now);
+
+  // Title keys miss "Waitin'" vs "Waiting"
+  assert.deepEqual(lookup(idx, 'Phish', "Waitin'"), { recording: null, song: null });
+
+  // MBID fallback finds it and sets matchedAs
+  const hit = lookup(idx, 'Phish', "Waitin'", { mbid: MBID_1, mbids });
+  assert.equal(hit.matchedAs, 'mbid');
+  assert.equal(hit.song.count, 1);
+  assert.equal(hit.recording.last, now - 86400);
+
+  // Title-key match does NOT use MBID fallback or set matchedAs
+  const direct = lookup(idx, 'Phish', 'Waiting', { mbid: MBID_1, mbids });
+  assert.equal(direct.matchedAs, undefined);
+  assert.equal(direct.song.count, 1);
+
+  // Unknown MBID still misses
+  assert.deepEqual(lookup(idx, 'Phish', "Waitin'", { mbid: MBID_2, mbids }), { recording: null, song: null });
+});
+
+test('combineMatch and formatTooltip preserve and render matchedAs', () => {
+  const now = Date.UTC(2026, 9, 10, 12) / 1000;
+  const entry = { last: now - 7 * 86400, count: 4, recent: [now - 7 * 86400] };
+  const mbidMatch = { recording: entry, song: entry, matchedAs: 'mbid' };
+
+  const combinedNoStream = SH.combineMatch(mbidMatch, null);
+  assert.equal(combinedNoStream.matchedAs, 'mbid');
+
+  const combinedWithStream = SH.combineMatch(mbidMatch, { starts: 2, plays: 2, skips: 0, last: now - 86400 });
+  assert.equal(combinedWithStream.matchedAs, 'mbid');
+  assert.equal(combinedWithStream.song.last, now - 86400);
+
+  assert.equal(
+    formatTooltip(mbidMatch, now, 30),
+    'Last played 3 Oct 2026 (7 days ago) · 1 play in last 30 days · 4 total · matched via MBID'
+  );
+  assert.match(playerLabel(mbidMatch, now, 30).tooltip, /· matched via MBID$/);
+});
+
+test('resolveMbidForUri and needsIsrcResolution check spotifyMbids, metaCache, isrcCache, and inFlight', () => {
+  const spotifyMbids = new Map([[SP_URI_1, MBID_1]]);
+  const metaCache = new Map([
+    ['spotify:track:1111111111111111111111', { artist: 'A', title: 'B', isrc: 'USRC11111111' }],
+    ['spotify:track:2222222222222222222222', { artist: 'A', title: 'C', isrc: 'USRC22222222' }],
+    ['spotify:track:3333333333333333333333', { artist: 'A', title: 'D', isrc: null }],
+  ]);
+  const isrcCache = new Map([
+    ['USRC11111111', { mbid: MBID_2, ts: 1700000000 }],
+    ['USRC22222222', { mbid: null, ts: 1700000000 }],
+  ]);
+  const inFlight = new Set(['spotify:track:4444444444444444444444']);
+
+  assert.equal(resolveMbidForUri(SP_URI_1, { spotifyMbids, metaCache, isrcCache }), MBID_1);
+  assert.equal(resolveMbidForUri('spotify:track:1111111111111111111111', { spotifyMbids, metaCache, isrcCache }), MBID_2);
+  assert.equal(resolveMbidForUri('spotify:track:2222222222222222222222', { spotifyMbids, metaCache, isrcCache }), null);
+
+  assert.equal(needsIsrcResolution(SP_URI_1, { mbidsSize: 1, spotifyMbids, metaCache, isrcCache, inFlight }), false);
+  assert.equal(needsIsrcResolution('spotify:track:1111111111111111111111', { mbidsSize: 1, spotifyMbids, metaCache, isrcCache, inFlight }), false);
+  assert.equal(needsIsrcResolution('spotify:track:2222222222222222222222', { mbidsSize: 1, spotifyMbids, metaCache, isrcCache, inFlight }), false);
+  assert.equal(needsIsrcResolution('spotify:track:3333333333333333333333', { mbidsSize: 1, spotifyMbids, metaCache, isrcCache, inFlight }), false);
+  assert.equal(needsIsrcResolution('spotify:track:4444444444444444444444', { mbidsSize: 1, spotifyMbids, metaCache, isrcCache, inFlight }), false);
+  assert.equal(needsIsrcResolution('spotify:track:5555555555555555555555', { mbidsSize: 0, spotifyMbids, metaCache, isrcCache, inFlight }), false);
+  assert.equal(needsIsrcResolution('spotify:track:5555555555555555555555', { mbidsSize: 1, spotifyMbids, metaCache, isrcCache, inFlight }), true);
+  assert.equal(needsIsrcResolution('spotify:local:foo', { mbidsSize: 1, spotifyMbids, metaCache, isrcCache, inFlight }), false);
+});
+
+test('mbNextSlot enforces >= 1050ms spacing and parseIsrcResponse handles hits, misses, and retries', () => {
+  const s1 = mbNextSlot(0, 1000);
+  assert.equal(s1.waitMs, 0);
+  assert.equal(s1.at, 1000);
+  assert.equal(s1.nextSlot, 2050);
+
+  const s2 = mbNextSlot(s1.nextSlot, 1200);
+  assert.equal(s2.waitMs, 850);
+  assert.equal(s2.at, 2050);
+  assert.equal(s2.nextSlot, 3100);
+
+  assert.deepEqual(parseIsrcResponse(200, { recordings: [{ id: MBID_1.toUpperCase() }] }), { ok: true, mbid: MBID_1, retryable: false });
+  assert.deepEqual(parseIsrcResponse(200, { recordings: [] }), { ok: true, mbid: null, retryable: false });
+  assert.deepEqual(parseIsrcResponse(404, {}), { ok: true, mbid: null, retryable: false });
+  assert.deepEqual(parseIsrcResponse(429, {}), { ok: false, mbid: null, retryable: true });
+  assert.deepEqual(parseIsrcResponse(503, {}), { ok: false, mbid: null, retryable: true });
+  assert.deepEqual(parseIsrcResponse(400, {}), { ok: false, mbid: null, retryable: false });
 });

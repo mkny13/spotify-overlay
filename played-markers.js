@@ -114,12 +114,16 @@ function mergeTracks(index, rawTracks, nowSec = Date.now() / 1000) {
 
 /**
  * Returns {recording, song}: `recording` is the exact-title entry (this version), `song` the strict key, then the
- * loose fallback (all versions merged). Both null when never scrobbled. A future, more precise recording source
- * (e.g. Spotify streaming history keyed by track URI) can fill `recording` here without changing callers.
+ * loose fallback (all versions merged). Both null when never scrobbled. When title keys miss and `mbidOpts`
+ * ({ mbid, mbids }) is provided, falls back to the MBID index and tags the match with `matchedAs: 'mbid'`.
  */
-function lookup(index, artist, title) {
+function lookup(index, artist, title, mbidOpts = null) {
   const recording = index.get(exactKey(artist, title)) || null;
   const song = index.get(normKey(artist, title)) || index.get(looseKey(artist, title)) || recording;
+  if (!song && mbidOpts && mbidOpts.mbid && mbidOpts.mbids) {
+    const mbidEntry = mbidOpts.mbids.get(mbidOpts.mbid) || null;
+    if (mbidEntry) return { recording: mbidEntry, song: mbidEntry, matchedAs: 'mbid' };
+  }
   return { recording, song };
 }
 
@@ -201,7 +205,9 @@ function combineMatch(match, streamAgg) {
   if (!streamAgg) return match;
   const recording = combineLast(m.recording, streamAgg);
   const song = !m.song || m.song === m.recording ? recording : m.song;
-  return { recording, song };
+  const out = { recording, song };
+  if (match && match.matchedAs) out.matchedAs = match.matchedAs;
+  return out;
 }
 
 function importSummary({ plays, tracks, firstYear, lastYear }) {
@@ -230,6 +236,7 @@ function formatTooltip(match, nowSec, days, skipOpts = {}) {
   let extra = '';
   if (entry && entry.disagree) extra += ` · Last.fm ${fmtDate(entry.lfmLast)}, export ${fmtDate(entry.streamLast)} (${entry.source === 'export' ? 'export' : 'Last.fm'} is later)`;
   if (skipOpts.skip !== false && entry && entry.starts && isUsuallySkipped(entry, skipOpts.minStarts, skipOpts.minRate)) extra += ` · ${skipText(entry)}`;
+  if (match && match.matchedAs) extra += ` · matched via ${match.matchedAs === 'mbid' ? 'MBID' : match.matchedAs}`;
   return base + extra;
 }
 
@@ -607,6 +614,93 @@ function findInPlaylists(playlists, target) {
   return { recording: recording.sort(order), other: other.sort(order) };
 }
 
+// ----- MusicBrainz recording ID (MBID) matching & ISRC resolution (pure) -----
+const MB_MIN_SPACING_MS = 1050;
+
+/** Normalize a Spotify track URL, URI, or bare 22-char base62 ID into `spotify:track:<id>`; null otherwise. */
+function normalizeSpotifyTrackUri(id) {
+  if (typeof id !== 'string') return null;
+  const m = /^(?:https?:\/\/open\.spotify\.com\/(?:intl-[a-zA-Z0-9_-]+\/)?track\/|spotify:track:)?([A-Za-z0-9]{22})(?:[?#].*)?$/.exec(id.trim());
+  return m ? 'spotify:track:' + m[1] : null;
+}
+
+/** Extract { mbid, spotifyUri, ts } from a ListenBrainz listen with `mbid_mapping.recording_mbid`, or null. */
+function parseListenMbid(t) {
+  if (!t || !t.track_metadata) return null;
+  const ts = Number(t.listened_at);
+  if (!(ts > 0)) return null;
+  const m = t.track_metadata;
+  const rawMbid = m.mbid_mapping && m.mbid_mapping.recording_mbid;
+  const mbid = typeof rawMbid === 'string' && rawMbid.trim() ? rawMbid.trim().toLowerCase() : null;
+  if (!mbid) return null;
+  const rawSpotify = m.additional_info && m.additional_info.spotify_id;
+  return { mbid, spotifyUri: normalizeSpotifyTrackUri(rawSpotify), ts };
+}
+
+/** Merge MBID play entries into `mbidIndex` and optional `spotifyMbids` map. Returns { added, dirtyMbids, dirtySpotify }. */
+function mergeMbids(mbidIndex, rawListens, spotifyMbids = null, nowSec = Date.now() / 1000) {
+  let added = 0;
+  const dirtyMbids = new Set(), dirtySpotify = new Set();
+  for (const raw of rawListens || []) {
+    const p = parseListenMbid(raw);
+    if (!p) continue;
+    bump(mbidIndex, p.mbid, p.ts, nowSec);
+    dirtyMbids.add(p.mbid);
+    if (spotifyMbids && p.spotifyUri && spotifyMbids.get(p.spotifyUri) !== p.mbid) {
+      spotifyMbids.set(p.spotifyUri, p.mbid);
+      dirtySpotify.add(p.spotifyUri);
+    }
+    added++;
+  }
+  return { added, dirtyMbids, dirtySpotify };
+}
+
+/** Resolve a cached recording MBID for a Spotify URI from `spotifyMbids` or `metaCache` + `isrcCache`. */
+function resolveMbidForUri(uri, { spotifyMbids, metaCache, isrcCache } = {}) {
+  if (typeof uri !== 'string' || !uri) return null;
+  const direct = spotifyMbids && spotifyMbids.get(uri);
+  if (direct) return direct;
+  const m = metaCache && metaCache.get(uri);
+  const isrc = m && m.isrc;
+  if (isrc && isrcCache && isrcCache.has(isrc)) {
+    const cached = isrcCache.get(isrc);
+    return (cached && cached.mbid) || null;
+  }
+  return null;
+}
+
+/** True when `uri` should be queued for background Spotify ISRC -> MusicBrainz MBID resolution. */
+function needsIsrcResolution(uri, { mbidsSize = 0, spotifyMbids, metaCache, isrcCache, inFlight } = {}) {
+  if (!(mbidsSize > 0) || typeof uri !== 'string' || !trackIdsFromUris([uri]).length) return false;
+  if (inFlight && inFlight.has(uri)) return false;
+  if (spotifyMbids && spotifyMbids.has(uri)) return false;
+  const m = metaCache && metaCache.get(uri);
+  if (m) {
+    if (!m.isrc) return false;
+    if (isrcCache && isrcCache.has(m.isrc)) return false;
+  }
+  return true;
+}
+
+/** Compute the next MusicBrainz request slot enforcing >= spacingMs (default 1050ms) between requests. */
+function mbNextSlot(lastSlot, nowMs, spacingMs = MB_MIN_SPACING_MS) {
+  const at = Math.max(nowMs, lastSlot);
+  return { at, nextSlot: at + spacingMs, waitMs: Math.max(0, at - nowMs) };
+}
+
+/** Parse a MusicBrainz `/ws/2/isrc/<isrc>?fmt=json` response into { ok, mbid, retryable }. */
+function parseIsrcResponse(status, body) {
+  if (status === 404) return { ok: true, mbid: null, retryable: false };
+  if (status === 429 || status === 503 || status >= 500) return { ok: false, mbid: null, retryable: true };
+  if (status >= 200 && status < 300) {
+    const recs = body && Array.isArray(body.recordings) ? body.recordings : [];
+    const raw = recs[0] && recs[0].id;
+    const mbid = typeof raw === 'string' && raw.trim() ? raw.trim().toLowerCase() : null;
+    return { ok: true, mbid, retryable: false };
+  }
+  return { ok: false, mbid: null, retryable: false };
+}
+
 if (typeof module !== 'undefined') {
   module.exports = {
     playlistEntry,
@@ -656,6 +750,13 @@ if (typeof module !== 'undefined') {
     rowInfo,
     getLikedAnchor,
     checkScanWarnings,
+    normalizeSpotifyTrackUri,
+    parseListenMbid,
+    mergeMbids,
+    resolveMbidForUri,
+    needsIsrcResolution,
+    mbNextSlot,
+    parseIsrcResponse,
   };
 }
 
@@ -686,10 +787,11 @@ if (typeof window !== 'undefined') {
   const log = (...a) => console.log('[played-markers]', ...a);
   const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
-  // ----- IndexedDB: stores "idx" (=exact | strict | ~loose key -> {last,count,recent:[ts...]}), "meta" ('state' -> {maxTs, user, sync}; 'streamsMeta' -> import summary)
-  // and "streams" (track uri -> {starts,plays,skips,msPlayed,last} from the Spotify export; independent of Last.fm) -----
+  // ----- IndexedDB: stores "idx" (=exact | strict | ~loose key -> {last,count,recent:[ts...]}), "meta" ('state' -> {maxTs, user, sync}; 'streamsMeta' -> import summary),
+  // "streams" (track uri -> {starts,plays,skips,msPlayed,last} from the Spotify export; independent of Last.fm),
+  // "mbids" (recording_mbid -> {last,count,recent}), "spotifyMbids" (spotifyUri -> recording_mbid), and "isrcCache" (isrc -> {mbid,ts}) -----
   const db = await new Promise((resolve, reject) => {
-    const r = indexedDB.open('played-markers', 4);
+    const r = indexedDB.open('played-markers', 5);
     let blockedLogged = false;
     r.onblocked = () => { if (!blockedLogged) { blockedLogged = true; log('database open blocked'); } };
     r.onupgradeneeded = (ev) => {
@@ -697,6 +799,11 @@ if (typeof window !== 'undefined') {
       if (ev.oldVersion < 1) { d.createObjectStore('idx'); d.createObjectStore('meta'); }
       else if (ev.oldVersion < 3) { r.transaction.objectStore('idx').clear(); r.transaction.objectStore('meta').clear(); } // v2 added entry.recent, v3 adds exact (=) recording keys: wipe, full resync
       if (ev.oldVersion < 4) d.createObjectStore('streams'); // v4: export aggregates; a v3 database keeps its idx data
+      if (ev.oldVersion < 5) { // v5: MusicBrainz recording MBID index + ISRC cache; keeps idx, streams, meta
+        d.createObjectStore('mbids');
+        d.createObjectStore('spotifyMbids');
+        d.createObjectStore('isrcCache');
+      }
     };
     r.onsuccess = () => resolve(r.result);
     r.onerror = () => reject(r.error);
@@ -706,6 +813,9 @@ if (typeof window !== 'undefined') {
   const req = (r) => new Promise((res, rej) => { r.onsuccess = () => res(r.result); r.onerror = () => rej(r.error); });
 
   const index = new Map();
+  const mbids = new Map();        // recording_mbid -> {last,count,recent}
+  const spotifyMbids = new Map(); // spotifyUri -> recording_mbid
+  const isrcCache = new Map();    // isrc -> {mbid,ts}
   const streams = new Map(); // uri -> {starts,plays,skips,msPlayed,last}
   let streamsMeta = null; // {files, plays, tracks, firstYear, lastYear, importedAt}
   const meta = { maxTs: 0, user: cfg.user, sync: null, lastSyncedAt: 0, lastSyncError: null }; // sync: {to,totalPages,done:[...]} while a Last.fm full sync is in progress;
@@ -717,24 +827,46 @@ if (typeof window !== 'undefined') {
     if (m) Object.assign(meta, m);
   }
   {
+    const tx = db.transaction(['mbids', 'spotifyMbids', 'isrcCache'], 'readonly');
+    const [mk, mv, sk, sv, ik, iv] = await Promise.all([
+      req(tx.objectStore('mbids').getAllKeys()), req(tx.objectStore('mbids').getAll()),
+      req(tx.objectStore('spotifyMbids').getAllKeys()), req(tx.objectStore('spotifyMbids').getAll()),
+      req(tx.objectStore('isrcCache').getAllKeys()), req(tx.objectStore('isrcCache').getAll()),
+    ]);
+    mk.forEach((k, i) => mbids.set(k, mv[i]));
+    sk.forEach((k, i) => spotifyMbids.set(k, sv[i]));
+    ik.forEach((k, i) => isrcCache.set(k, iv[i]));
+  }
+  {
     const tx = db.transaction(['streams', 'meta'], 'readonly');
     const [keys, vals, sm] = await Promise.all([req(tx.objectStore('streams').getAllKeys()), req(tx.objectStore('streams').getAll()), req(tx.objectStore('meta').get('streamsMeta'))]);
     keys.forEach((k, i) => streams.set(k, vals[i]));
     streamsMeta = sm || null;
   }
-  async function flush(dirty) {
+  async function flush(dirty, dirtyMbids = null, dirtySpotifyMbids = null) {
     const snap = [...dirty].map((k) => [k, { ...index.get(k) }]);
+    const mbidSnap = dirtyMbids ? [...dirtyMbids].map((k) => [k, { ...mbids.get(k) }]) : [];
+    const spSnap = dirtySpotifyMbids ? [...dirtySpotifyMbids].map((k) => [k, spotifyMbids.get(k)]) : [];
     const state = JSON.parse(JSON.stringify(meta)); // keys + progress commit in one transaction
-    const tx = db.transaction(['idx', 'meta'], 'readwrite');
+    const stores = ['idx', 'meta'];
+    if (mbidSnap.length) stores.push('mbids');
+    if (spSnap.length) stores.push('spotifyMbids');
+    const tx = db.transaction(stores, 'readwrite');
     snap.forEach(([k, v]) => tx.objectStore('idx').put(v, k));
+    mbidSnap.forEach(([k, v]) => tx.objectStore('mbids').put(v, k));
+    spSnap.forEach(([k, v]) => tx.objectStore('spotifyMbids').put(v, k));
     tx.objectStore('meta').put(state, 'state');
     await done(tx);
     dirty.clear();
+    if (dirtyMbids) dirtyMbids.clear();
+    if (dirtySpotifyMbids) dirtySpotifyMbids.clear();
   }
   async function wipe() {
-    index.clear(); Object.assign(meta, { maxTs: 0, user: cfg.identity, source: cfg.source, sync: null, lbSync: null, lastSyncedAt: 0, lastSyncError: null });
-    const tx = db.transaction(['idx', 'meta'], 'readwrite');
-    tx.objectStore('idx').clear(); tx.objectStore('meta').delete('state'); // scrobble index only: 'streamsMeta' and the streams store stay
+    index.clear(); mbids.clear(); spotifyMbids.clear();
+    Object.assign(meta, { maxTs: 0, user: cfg.identity, source: cfg.source, sync: null, lbSync: null, lastSyncedAt: 0, lastSyncError: null });
+    const tx = db.transaction(['idx', 'mbids', 'spotifyMbids', 'meta'], 'readwrite');
+    tx.objectStore('idx').clear(); tx.objectStore('mbids').clear(); tx.objectStore('spotifyMbids').clear();
+    tx.objectStore('meta').delete('state'); // scrobble index only: 'streamsMeta', 'streams' and 'isrcCache' stay
     await done(tx);
   }
   /** Replace the whole streams store (clear + put) and its summary in one transaction. */
@@ -818,7 +950,7 @@ if (typeof window !== 'undefined') {
   }
 
   /** Walk listens newest -> oldest from now down to meta.maxTs (exclusive), or all of them on a first sync. Resumable via meta.lbSync. */
-  async function syncListenBrainz(dirty) {
+  async function syncListenBrainz(dirty, dirtyMbids, dirtySpotifyMbids) {
     if (!meta.lbSync) meta.lbSync = { min: meta.maxTs || 0, cursor: Math.floor(Date.now() / 1000) + 1, edge: null, full: !meta.maxTs, pages: 0 };
     const st = meta.lbSync;
     if (st.full && !st.pages) toast('Played markers: downloading your ListenBrainz history in the background');
@@ -830,13 +962,16 @@ if (typeof window !== 'undefined') {
         const r = mergeTracks(index, p.fresh);
         r.dirty.forEach((k) => dirty.add(k));
         meta.maxTs = Math.max(meta.maxTs, r.maxTs);
+        const rm = mergeMbids(mbids, p.fresh, spotifyMbids);
+        rm.dirtyMbids.forEach((k) => dirtyMbids.add(k));
+        rm.dirtySpotify.forEach((k) => dirtySpotifyMbids.add(k));
       }
       if (p.done) break;
       st.cursor = p.cursor; st.edge = p.edge; st.pages++;
-      await flush(dirty); // keys + cursor commit together, so a restart resumes here
+      await flush(dirty, dirtyMbids, dirtySpotifyMbids); // keys + cursor commit together, so a restart resumes here
       if (st.full && st.pages % 20 === 0) toast(`Played markers: synced about ${(st.pages * LB_COUNT).toLocaleString('en-US')} listens`);
     }
-    meta.lbSync = null; await flush(dirty);
+    meta.lbSync = null; await flush(dirty, dirtyMbids, dirtySpotifyMbids);
     if (st.full) toast(`Played markers: sync complete (${index.size} keys)`);
   }
 
@@ -880,10 +1015,10 @@ if (typeof window !== 'undefined') {
       await flush(new Set());
     }
     syncing = true;
-    const dirty = new Set();
+    const dirty = new Set(), dirtyMbids = new Set(), dirtySpotifyMbids = new Set();
     try {
       if (!lastfm) {
-        await syncListenBrainz(dirty);
+        await syncListenBrainz(dirty, dirtyMbids, dirtySpotifyMbids);
       } else {
         const mode = syncMode(meta);
         if (mode !== 'incremental') { // full (or resumed) sync, pinned with `to` so page numbers stay stable
@@ -912,11 +1047,11 @@ if (typeof window !== 'undefined') {
       }
       meta.lastSyncedAt = Math.floor(Date.now() / 1000);
       meta.lastSyncError = null;
-      await flush(dirty);
+      await flush(dirty, dirtyMbids, dirtySpotifyMbids);
       version++; schedule(); refreshJukebox();
     } catch (e) {
       meta.lastSyncError = { message: (e && e.message) || String(e), at: Math.floor(Date.now() / 1000) };
-      await flush(dirty).catch((fe) => log('failed to persist sync error', fe));
+      await flush(dirty, dirtyMbids, dirtySpotifyMbids).catch((fe) => log('failed to persist sync error', fe));
       log('sync failed', e);
       toast('Played markers: sync error (' + e.message + ') - will resume', true);
     } finally { syncing = false; try { updatePlayerBar(); } catch (_) {} }
@@ -945,17 +1080,105 @@ if (typeof window !== 'undefined') {
     .pm-player-info.pm-stale::before{content:"\u26A0\u00A0";opacity:.65;}`;
   document.head.appendChild(style);
 
-  const metaCache = new Map(); // uri -> {artist,title}
-  async function resolveMeta(uris) { // fallback when the row doesn't show artist/title
+  const metaCache = new Map(); // uri -> {artist,title,isrc}
+  async function resolveMeta(uris) { // fallback when the row doesn't show artist/title, or to read external_ids.isrc
     const need = uris.filter((u) => !metaCache.has(u) && trackIdsFromUris([u]).length);
     for (let i = 0; i < need.length; i += 50) {
       const batch = need.slice(i, i + 50);
       try {
         const r = await Spicetify.CosmosAsync.get('https://api.spotify.com/v1/tracks?ids=' + trackIdsFromUris(batch).join(','));
-        (r.tracks || []).forEach((t, j) => t && metaCache.set(batch[j], { artist: t.artists[0].name, title: t.name }));
+        (r.tracks || []).forEach((t, j) => t && metaCache.set(batch[j], {
+          artist: (t.artists && t.artists[0] && t.artists[0].name) || '',
+          title: t.name,
+          isrc: (t.external_ids && t.external_ids.isrc) || null,
+        }));
         capMap(metaCache, 5000);
       } catch (e) { log('track metadata fallback failed', e); }
     }
+  }
+
+  // ----- Background ISRC -> MusicBrainz recording MBID resolver (rate-limited <= 1 req/s, cached in IDB) -----
+  const isrcInFlight = new Set();
+  const isrcResolvers = new Map(); // uri -> { resolve }
+  const isrcQueue = [];
+  let isrcDraining = false, mbNextAt = 0;
+
+  async function fetchIsrcMbid(isrc) {
+    const url = 'https://musicbrainz.org/ws/2/isrc/' + encodeURIComponent(isrc) + '?fmt=json';
+    for (let attempt = 0; ; attempt++) {
+      const slot = mbNextSlot(mbNextAt, Date.now());
+      mbNextAt = slot.nextSlot;
+      if (slot.waitMs > 0) await sleep(slot.waitMs);
+      let wait = Math.min(30000, 1500 * 2 ** attempt);
+      try {
+        const res = await fetch(url, { headers: { Accept: 'application/json' } });
+        const body = res.ok ? await res.json().catch(() => ({})) : {};
+        const parsed = parseIsrcResponse(res.status, body);
+        if (parsed.ok) return { ok: true, mbid: parsed.mbid };
+        if (!parsed.retryable || attempt >= 4) return { ok: false, mbid: null };
+        const ra = parseInt(res.headers.get('Retry-After'), 10);
+        if (Number.isFinite(ra) && ra > 0) wait = (ra + 1) * 1000;
+      } catch (e) {
+        if (attempt >= 4) { log('MusicBrainz ISRC lookup failed', e); return { ok: false, mbid: null }; }
+      }
+      await sleep(wait);
+    }
+  }
+
+  async function drainIsrcQueue() {
+    if (isrcDraining) return;
+    isrcDraining = true;
+    try {
+      while (isrcQueue.length) {
+        const batch = isrcQueue.splice(0, 50);
+        try {
+          await resolveMeta(batch);
+          for (const uri of batch) {
+            let resolvedMbid = resolveMbidForUri(uri, { spotifyMbids, metaCache, isrcCache });
+            const m = metaCache.get(uri);
+            const isrc = m && m.isrc;
+            if (!resolvedMbid && isrc && !isrcCache.has(isrc)) {
+              const res = await fetchIsrcMbid(isrc);
+              if (res.ok) {
+                const entry = { mbid: res.mbid, ts: Math.floor(Date.now() / 1000) };
+                isrcCache.set(isrc, entry);
+                try {
+                  const tx = db.transaction('isrcCache', 'readwrite');
+                  tx.objectStore('isrcCache').put(entry, isrc);
+                  await done(tx);
+                } catch (e) { log('isrcCache persist failed', e); }
+                resolvedMbid = res.mbid;
+                if (resolvedMbid && mbids.has(resolvedMbid)) { version++; schedule(); }
+              }
+            }
+            const p = isrcResolvers.get(uri);
+            if (p) { isrcResolvers.delete(uri); p.resolve(resolvedMbid || null); }
+            isrcInFlight.delete(uri);
+          }
+        } catch (e) {
+          log('ISRC batch failed', e);
+          for (const uri of batch) {
+            const p = isrcResolvers.get(uri);
+            if (p) { isrcResolvers.delete(uri); p.resolve(null); }
+            isrcInFlight.delete(uri);
+          }
+        }
+      }
+    } finally { isrcDraining = false; }
+  }
+
+  function queueIsrcResolution(uri) {
+    if (isrcInFlight.has(uri)) {
+      const existing = isrcResolvers.get(uri);
+      return existing ? existing.promise : Promise.resolve(null);
+    }
+    isrcInFlight.add(uri);
+    let resolve;
+    const promise = new Promise((r) => { resolve = r; });
+    isrcResolvers.set(uri, { resolve, promise });
+    isrcQueue.push(uri);
+    drainIsrcQueue();
+    return promise;
   }
   // ----- Mental Jukebox: playlist membership cache, context-menu add, row badge -----
   let jukeboxSet = new Set(), jukeboxId = null, jukeboxLoaded = false, jukeboxRefreshing = false, lastJukeboxRefresh = 0;
@@ -1009,7 +1232,13 @@ if (typeof window !== 'undefined') {
     const cell = resolveCell(row);
     cell.classList.add('pm-host');
     let dot = cell.querySelector(':scope > .pm-dot');
-    const agg = streams.get(info.uri), match = combineMatch(lookup(index, artist, title), agg), nowSec = Date.now() / 1000, kind = markerKind(match, nowSec, cfg.days);
+    const agg = streams.get(info.uri);
+    const cachedMbid = resolveMbidForUri(info.uri, { spotifyMbids, metaCache, isrcCache });
+    const found = lookup(index, artist, title, cachedMbid ? { mbid: cachedMbid, mbids } : null);
+    if (!found.song && !cachedMbid && needsIsrcResolution(info.uri, { mbidsSize: mbids.size, spotifyMbids, metaCache, isrcCache, inFlight: isrcInFlight })) {
+      queueIsrcResolution(info.uri);
+    }
+    const match = combineMatch(found, agg), nowSec = Date.now() / 1000, kind = markerKind(match, nowSec, cfg.days);
     const skipped = isUsuallySkipped(agg, cfg.skipMinStarts, cfg.skipMinRate);
     let mark = cell.querySelector(':scope > .pm-skip');
     const plan = skipMarkerPlan(skipped, kind);
@@ -1046,16 +1275,35 @@ if (typeof window !== 'undefined') {
     const stale = isSourceStale({ newestListenTs: meta.maxTs, isPlaying, lastPlayAt, nowSec, staleHours: cfg.staleHours });
     return formatSyncStatus({ lastSyncedAt: meta.lastSyncedAt, newestListenTs: meta.maxTs, lastError: meta.lastSyncError, nowSec, stale, staleHours: cfg.staleHours });
   }
-  function capturePlayerEntry() {
+  async function capturePlayerEntry() {
     notePlayback();
     const item = Spicetify.Player.data && Spicetify.Player.data.item;
     const artist = item && item.artists && item.artists[0] && item.artists[0].name, title = item && item.name;
     if (!artist || !title) { playerLabelCur = null; return updatePlayerBar(); }
-    const uri = item.uri, found = lookup(index, artist, title);
+    const uri = item.uri;
+    const cachedMbid = resolveMbidForUri(uri, { spotifyMbids, metaCache, isrcCache });
+    let found = lookup(index, artist, title, cachedMbid ? { mbid: cachedMbid, mbids } : null);
     const copy = (e) => e ? { ...e, recent: e.recent && e.recent.slice() } : null;
-    const match = combineMatch({ recording: copy(found.recording), song: copy(found.song) }, typeof uri === 'string' ? streams.get(uri) : null);
+    const buildMatch = (f) => {
+      const m = { recording: copy(f.recording), song: copy(f.song) };
+      if (f.matchedAs) m.matchedAs = f.matchedAs;
+      return combineMatch(m, typeof uri === 'string' ? streams.get(uri) : null);
+    };
+    let match = buildMatch(found);
     playerLabelCur = { match, capturedAt: Date.now() / 1000, never: !asMatch(match).song };
     updatePlayerBar();
+    if (!found.song && !cachedMbid && needsIsrcResolution(uri, { mbidsSize: mbids.size, spotifyMbids, metaCache, isrcCache, inFlight: isrcInFlight })) {
+      const resolvedMbid = await queueIsrcResolution(uri);
+      if (resolvedMbid && mbids.has(resolvedMbid)) {
+        const currentItem = Spicetify.Player.data && Spicetify.Player.data.item;
+        if (currentItem && currentItem.uri === uri) {
+          found = lookup(index, artist, title, { mbid: resolvedMbid, mbids });
+          match = buildMatch(found);
+          playerLabelCur = { ...playerLabelCur, match, never: !asMatch(match).song };
+          updatePlayerBar();
+        }
+      }
+    }
   }
   function updatePlayerBar() {
     const bar = document.querySelector(PLAYER_BAR);
@@ -1137,7 +1385,7 @@ if (typeof window !== 'undefined') {
       for (const row of rows) {
         const info = rowInfo(row);
         if (!info) continue;
-        const stamp = `${info.uri}|${version}|${index.size}|${streams.size}|${cfg.skipMinStarts}|${cfg.skipMinRate}|${likedCache.get(info.uri)}`;
+        const stamp = `${info.uri}|${version}|${index.size}|${mbids.size}|${streams.size}|${cfg.skipMinStarts}|${cfg.skipMinRate}|${likedCache.get(info.uri)}`;
         if (row.dataset.pmStamp === stamp) continue;
         row.dataset.pmStamp = stamp;
         jukeboxBadge(row, info);
