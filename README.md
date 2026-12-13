@@ -62,7 +62,7 @@ retry in the sync block).
 | Surface | Status | Verified by |
 |---|---|---|
 | Last.fm `user.getRecentTracks` JSON contract — `body.recenttracks.track[]` entries with `artist['#text']`, `name`, `date.uts`; pagination via `@attr.totalPages` and `@attr.nowplaying` skip; error via `body.error` | verified | `scripts/lastfm-smoke.mjs` (live Last.fm API; needs `LASTFM_API_KEY`, not in CI) |
-| Pure logic — `pagesToFetch`, `capMap`, `batchUris`, `applyContains`, `toggleLiked`, `likedLabel`, `escapeHtml`, `trackIdsFromUris`, `planCopy`, `copyName`, `parsePlaylistId`, `planJukeboxAdd`, `jukeboxToast`, `normKey`, `looseKey`, `exactKey`, `parseTrack`, `mergeTracks`, `lookup`, `markerKind`, `formatTooltip`, `playerLabel`, `isSourceStale`, `formatSyncStatus`, `classifyEntry`, `aggregateEntries`, `isUsuallySkipped`, `combineLast`, `combineMatch`, `importSummary`, `fiberInfo`, `domTrackInfo`, `rowInfo`, `getLikedAnchor`, `checkScanWarnings`, `skipMarkerPlan`, `readSettings`, `syncMode`, `lbPage`, `sourceChange`, `playlistEntry`, `planPlaylistRefresh`, `findInPlaylists`, `normalizeSpotifyTrackUri`, `parseListenMbid`, `mergeMbids`, `resolveMbidForUri`, `needsIsrcResolution`, `mbNextSlot`, `parseIsrcResponse`, `isUnheard`, `selectUnheard`, `unheardButtonLabel` | verified | `node --test` in `test/` (`test/played-markers.test.js`, `test/playlist-copy.test.js`, `test/in-playlists.test.js`, `test/unheard-filter.test.js`, `test/security.test.js`, `test/no-secrets.test.js`, `test/docs-drift.test.js`) |
+| Pure logic — `pagesToFetch`, `capMap`, `batchUris`, `applyContains`, `toggleLiked`, `likedLabel`, `escapeHtml`, `trackIdsFromUris`, `planCopy`, `copyName`, `parsePlaylistId`, `planJukeboxAdd`, `jukeboxToast`, `normKey`, `looseKey`, `exactKey`, `parseTrack`, `mergeTracks`, `lookup`, `markerKind`, `formatTooltip`, `playerLabel`, `isSourceStale`, `formatSyncStatus`, `classifyEntry`, `aggregateEntries`, `isUsuallySkipped`, `combineLast`, `combineMatch`, `importSummary`, `fiberInfo`, `domTrackInfo`, `rowInfo`, `getLikedAnchor`, `checkScanWarnings`, `skipMarkerPlan`, `readSettings`, `syncMode`, `lbPage`, `sourceChange`, `playlistEntry`, `planPlaylistRefresh`, `findInPlaylists`, `normalizeSpotifyTrackUri`, `parseListenMbid`, `mergeMbids`, `resolveMbidForUri`, `needsIsrcResolution`, `mbNextSlot`, `parseIsrcResponse`, `isUnheard`, `selectUnheard`, `unheardButtonLabel` | verified | `node --test` in `test/` (`test/played-markers.test.js`, `test/playlist-copy.test.js`, `test/in-playlists.test.js`, `test/unheard-filter.test.js`, `test/break-alarm.test.js`, `test/security.test.js`, `test/no-secrets.test.js`, `test/docs-drift.test.js`) |
 
 No DOM selector, CSS theme variable, or LibraryAPI/Spicetify event name or shape is verifiable
 from CI; everything below is **guessed** from Spicetify/Spotify conventions and confirmed only in
@@ -149,3 +149,27 @@ Last.fm has no skip data and misses any period when scrobbling was off. In the s
 - "Last played" is the later of the Last.fm and export dates, so tracks missing from Last.fm still get a dot. If the two dates differ by more than a day, the tooltip shows both.
 - A track is **usually skipped** (small `⤼` next to the dot, tooltip `Skipped N of M times`) when it has at least "min starts" (default 5) starts and a skip rate of at least "min skip rate %" (default 60).
 - Re-importing replaces the previous import atomically; "Resync from scratch" and a username change leave it alone. Matching is by exact track URI.
+
+## Break alarm
+
+Spotify auto-updates overwrite Spicetify's patch, which silently disables `played-markers.js`. `scripts/break-alarm.js` checks for three broken signs (`xpui.spa` present without an `xpui/` folder, `xpui/extensions/played-markers.js` missing, or `[Backup] version` in `~/.config/spicetify/config-xpui.ini` differing from Spotify's `CFBundleShortVersionString` in `Info.plist`) as well as a stale deploy (`~/.config/spicetify/Extensions/played-markers.js` missing or differing from this repo's copy), and sends a macOS notification via `osascript` when anything is wrong.
+
+Run a manual check:
+
+```bash
+node scripts/break-alarm.js
+```
+
+Install the `launchd` agent to run at login and every hour (`StartInterval = 3600`):
+
+1. Copy `scripts/com.mkny13.spotify-overlay-break-alarm.plist` to `~/Library/LaunchAgents/`:
+   ```bash
+   cp scripts/com.mkny13.spotify-overlay-break-alarm.plist ~/Library/LaunchAgents/
+   ```
+2. Edit `~/Library/LaunchAgents/com.mkny13.spotify-overlay-break-alarm.plist` and replace `/REPLACE/WITH/PATH/TO/spotify-overlay/scripts/break-alarm.js` with the absolute path to `scripts/break-alarm.js` in your checkout.
+3. Load the agent:
+   ```bash
+   launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.mkny13.spotify-overlay-break-alarm.plist
+   ```
+
+Auto-reapply is **off by default** because `spicetify backup apply` restarts Spotify. Pass `--auto-apply` (manually or in `ProgramArguments`) to opt in to running `brew upgrade spicetify-cli && spicetify backup apply` automatically when a broken state is detected.
