@@ -249,13 +249,52 @@ function baseTooltip(match, nowSec, days) {
   return `Last played ${fmtDate(entry.last)} (${ago}) · ${counts}`;
 }
 
+function fmtAgo(ts, nowSec) {
+  const diff = Math.max(0, Math.floor(nowSec - ts));
+  if (diff < 60) return 'just now';
+  if (diff < 3600) return `${Math.floor(diff / 60)}m ago`;
+  if (diff < 86400) return `${Math.floor(diff / 3600)}h ago`;
+  return `${Math.floor(diff / 86400)}d ago`;
+}
+
+/** True when Spotify is playing (or played within 30 min) and newestListenTs is older than staleHours. */
+function isSourceStale({ newestListenTs, isPlaying, lastPlayAt, nowSec, staleHours } = {}) {
+  if (!(staleHours > 0) || !(newestListenTs > 0) || !Number.isFinite(nowSec)) return false;
+  const playedRecently = Boolean(isPlaying) || (lastPlayAt > 0 && (nowSec - lastPlayAt) <= 30 * 60);
+  if (!playedRecently) return false;
+  return (nowSec - newestListenTs) > staleHours * 3600;
+}
+
+/** Format sync health for the settings modal and player-bar tooltip. */
+function formatSyncStatus({ lastSyncedAt, newestListenTs, lastError, nowSec, stale, staleHours } = {}) {
+  const synced = lastSyncedAt > 0 ? fmtAgo(lastSyncedAt, nowSec) : 'never';
+  const newest = newestListenTs > 0 ? fmtAgo(newestListenTs, nowSec) : 'none';
+  const hours = staleHours > 0 ? staleHours : 3;
+  const errMsg = lastError ? (typeof lastError === 'string' ? lastError : lastError.message) : '';
+  const errAt = lastError && lastError.at > 0 ? ` (${fmtAgo(lastError.at, nowSec)})` : '';
+  const lines = [`Last synced: ${synced}`, `Newest listen: ${newest}`];
+  const parts = [`Synced ${synced}`, `Newest listen ${newest}`];
+  if (errMsg) {
+    lines.push(`Last error${errAt}: ${errMsg}`);
+    parts.push(`Error: ${errMsg}`);
+  }
+  if (stale) {
+    lines.push(`Warning: newest listen is > ${hours}h old while playing`);
+    parts.push(`\u26A0 Source may be stale (>${hours}h)`);
+  }
+  return { indicator: parts.join(' · '), modalText: lines.join(' · '), lines, stale: Boolean(stale) };
+}
+
 /** Player-bar label: short visible text (song level) plus the full tooltip. No song entry means never scrobbled. */
-function playerLabel(match, nowSec, days = 0, skipOpts = {}) {
+function playerLabel(match, nowSec, days = 0, skipOpts = {}, syncStatus = null) {
   const entry = asMatch(match).song;
-  if (!entry) return { short: 'never played', tooltip: 'Never played' };
-  const n = daysAgo(entry.last, nowSec);
-  const short = n === 0 ? 'played today' : n === 1 ? 'played 1 day ago' : `played ${n} days ago`;
-  return { short, tooltip: formatTooltip(match, nowSec, days, skipOpts) };
+  const short = !entry ? 'never played'
+    : (() => { const n = daysAgo(entry.last, nowSec); return n === 0 ? 'played today' : n === 1 ? 'played 1 day ago' : `played ${n} days ago`; })();
+  const baseTip = !entry ? 'Never played' : formatTooltip(match, nowSec, days, skipOpts);
+  if (!syncStatus) return { short, tooltip: baseTip };
+  const indicator = typeof syncStatus === 'string' ? syncStatus : (syncStatus.indicator || formatSyncStatus({ ...syncStatus, nowSec }).indicator);
+  const tooltip = indicator ? `${baseTip}\n${indicator}` : baseTip;
+  return { short, tooltip, stale: Boolean(syncStatus.stale) };
 }
 
 /** Escape a value for interpolation into an HTML template (text or double/single-quoted attribute). */
@@ -461,6 +500,8 @@ function skipMarkerPlan(skipped, kind) {
 
 // Raw settings-form strings -> values to store plus an optional warning. A bad jukebox id omits the key (keeps previous).
 function readSettings(form) {
+  const rawStale = String(form.staleHours ?? '').trim();
+  const parsedStale = parseFloat(rawStale);
   const values = {
     skipMinStarts: form.skipMinStarts,
     skipMinRate: form.skipMinRate,
@@ -469,6 +510,7 @@ function readSettings(form) {
     source: form.source === 'lastfm' ? 'lastfm' : 'listenbrainz',
     lbUser: String(form.lbUser || '').trim(),
     days: form.days,
+    staleHours: rawStale !== '' && Number.isFinite(parsedStale) && parsedStale > 0 ? parsedStale : 3,
   };
   let warning = null;
   const jb = String(form.jukebox || '').trim();
@@ -599,6 +641,8 @@ if (typeof module !== 'undefined') {
     markerKind,
     formatTooltip,
     playerLabel,
+    isSourceStale,
+    formatSyncStatus,
     classifyEntry,
     aggregateEntries,
     isUsuallySkipped,
@@ -636,6 +680,7 @@ if (typeof window !== 'undefined') {
     get skipMinRate() { const n = parseFloat(LS.get(PREFIX + 'skipMinRate')); return n > 0 ? n : DEFAULT_SKIP_MIN_RATE; },
     get skipOpts() { return { minStarts: this.skipMinStarts, minRate: this.skipMinRate }; },
     get days() { const n = parseInt(LS.get(PREFIX + 'days'), 10); return n > 0 ? n : 30; },
+    get staleHours() { const n = parseFloat(LS.get(PREFIX + 'staleHours')); return Number.isFinite(n) && n > 0 ? n : 3; },
     set(k, v) { LS.set(PREFIX + k, String(v)); },
   };
   const log = (...a) => console.log('[played-markers]', ...a);
@@ -663,7 +708,7 @@ if (typeof window !== 'undefined') {
   const index = new Map();
   const streams = new Map(); // uri -> {starts,plays,skips,msPlayed,last}
   let streamsMeta = null; // {files, plays, tracks, firstYear, lastYear, importedAt}
-  const meta = { maxTs: 0, user: cfg.user, sync: null }; // sync: {to,totalPages,done:[...]} while a Last.fm full sync is in progress;
+  const meta = { maxTs: 0, user: cfg.user, sync: null, lastSyncedAt: 0, lastSyncError: null }; // sync: {to,totalPages,done:[...]} while a Last.fm full sync is in progress;
   // lbSync: {min,cursor,edge} while a ListenBrainz pull is in progress; source: 'lastfm' (also when absent) | 'listenbrainz'
   {
     const tx = db.transaction(['idx', 'meta'], 'readonly');
@@ -687,7 +732,7 @@ if (typeof window !== 'undefined') {
     dirty.clear();
   }
   async function wipe() {
-    index.clear(); Object.assign(meta, { maxTs: 0, user: cfg.identity, source: cfg.source, sync: null, lbSync: null });
+    index.clear(); Object.assign(meta, { maxTs: 0, user: cfg.identity, source: cfg.source, sync: null, lbSync: null, lastSyncedAt: 0, lastSyncError: null });
     const tx = db.transaction(['idx', 'meta'], 'readwrite');
     tx.objectStore('idx').clear(); tx.objectStore('meta').delete('state'); // scrobble index only: 'streamsMeta' and the streams store stay
     await done(tx);
@@ -837,36 +882,44 @@ if (typeof window !== 'undefined') {
     syncing = true;
     const dirty = new Set();
     try {
-      if (!lastfm) { await syncListenBrainz(dirty); version++; schedule(); refreshJukebox(); return; }
-      const mode = syncMode(meta);
-      if (mode !== 'incremental') { // full (or resumed) sync, pinned with `to` so page numbers stay stable
-        if (mode === 'full-new') {
-          const to = Math.floor(Date.now() / 1000);
-          const first = await lfm({ to, page: 1 });
-          const totalPages = parseInt(first['@attr']?.totalPages, 10) || 1;
-          meta.sync = { to, totalPages, done: [] };
-          mergePage(first, dirty); meta.sync.done.push(1);
+      if (!lastfm) {
+        await syncListenBrainz(dirty);
+      } else {
+        const mode = syncMode(meta);
+        if (mode !== 'incremental') { // full (or resumed) sync, pinned with `to` so page numbers stay stable
+          if (mode === 'full-new') {
+            const to = Math.floor(Date.now() / 1000);
+            const first = await lfm({ to, page: 1 });
+            const totalPages = parseInt(first['@attr']?.totalPages, 10) || 1;
+            meta.sync = { to, totalPages, done: [] };
+            mergePage(first, dirty); meta.sync.done.push(1);
+            await flush(dirty);
+            toast(`Played markers: syncing ${totalPages} pages of scrobbles in the background`);
+          }
+          const { to, totalPages } = meta.sync;
+          const pages = pagesToFetch(meta.sync);
+          await runPages({ to }, totalPages, pages, dirty);
+          meta.sync = null; await flush(dirty);
+          toast(`Played markers: sync complete (${index.size} keys)`);
+        } else { // incremental
+          const params = { from: meta.maxTs + 1, to: Math.floor(Date.now() / 1000) };
+          const first = await lfm({ ...params, page: 1 });
+          const total = parseInt(first['@attr']?.totalPages, 10) || 1;
+          mergePage(first, dirty);
           await flush(dirty);
-          toast(`Played markers: syncing ${totalPages} pages of scrobbles in the background`);
+          if (total > 1) await runPages(params, total, Array.from({ length: total - 1 }, (_, i) => i + 2), dirty);
         }
-        const { to, totalPages } = meta.sync;
-        const pages = pagesToFetch(meta.sync);
-        await runPages({ to }, totalPages, pages, dirty);
-        meta.sync = null; await flush(dirty);
-        toast(`Played markers: sync complete (${index.size} keys)`);
-      } else { // incremental
-        const params = { from: meta.maxTs + 1, to: Math.floor(Date.now() / 1000) };
-        const first = await lfm({ ...params, page: 1 });
-        const total = parseInt(first['@attr']?.totalPages, 10) || 1;
-        mergePage(first, dirty);
-        await flush(dirty);
-        if (total > 1) await runPages(params, total, Array.from({ length: total - 1 }, (_, i) => i + 2), dirty);
       }
+      meta.lastSyncedAt = Math.floor(Date.now() / 1000);
+      meta.lastSyncError = null;
+      await flush(dirty);
       version++; schedule(); refreshJukebox();
     } catch (e) {
+      meta.lastSyncError = { message: (e && e.message) || String(e), at: Math.floor(Date.now() / 1000) };
+      await flush(dirty).catch((fe) => log('failed to persist sync error', fe));
       log('sync failed', e);
       toast('Played markers: sync error (' + e.message + ') - will resume', true);
-    } finally { syncing = false; }
+    } finally { syncing = false; try { updatePlayerBar(); } catch (_) {} }
   }
 
   // ----- DOM: find rows -> track URI (React fiber or fallback) -> artist/title -> dot -----
@@ -887,8 +940,9 @@ if (typeof window !== 'undefined') {
     .pm-heart:not(.pm-liked){visibility:hidden;}
     ${ROW.split(',').map((r) => r.trim() + ':hover .pm-heart').join(',')}{visibility:visible !important;}
     .pm-jukebox-badge{display:inline-block;margin-left:6px;padding:0 5px;border-radius:3px;font-size:10px;line-height:14px;background:var(--spice-button,#1ed760);color:var(--spice-main,#000);vertical-align:middle;}
-    .pm-player-info{font-size:11px;color:var(--spice-subtext);margin-left:8px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;max-width:150px;}
-    .pm-player-info.pm-never{opacity:.55;font-style:italic;}`;
+    .pm-player-info{font-size:11px;color:var(--spice-subtext);margin-left:8px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;max-width:170px;}
+    .pm-player-info.pm-never{opacity:.55;font-style:italic;}
+    .pm-player-info.pm-stale::before{content:"\u26A0\u00A0";opacity:.65;}`;
   document.head.appendChild(style);
 
   const metaCache = new Map(); // uri -> {artist,title}
@@ -979,15 +1033,28 @@ if (typeof window !== 'undefined') {
   }
   // The label is captured once per song (songchange) and then only re-attached to the DOM, never recomputed:
   // a sync that scrobbles the current play must not flip it to "today". Copy the entry, the index mutates it in place.
-  let playerLabelCur = null; // {short, tooltip, never}
+  let playerLabelCur = null; // {match, capturedAt, never}
+  let lastPlayAt = 0;
+  function notePlayback() {
+    if (Spicetify.Player && typeof Spicetify.Player.isPlaying === 'function' && Spicetify.Player.isPlaying()) {
+      lastPlayAt = Math.floor(Date.now() / 1000);
+    }
+  }
+  function currentSyncStatus() {
+    const nowSec = Math.floor(Date.now() / 1000);
+    const isPlaying = Boolean(Spicetify.Player && typeof Spicetify.Player.isPlaying === 'function' && Spicetify.Player.isPlaying());
+    const stale = isSourceStale({ newestListenTs: meta.maxTs, isPlaying, lastPlayAt, nowSec, staleHours: cfg.staleHours });
+    return formatSyncStatus({ lastSyncedAt: meta.lastSyncedAt, newestListenTs: meta.maxTs, lastError: meta.lastSyncError, nowSec, stale, staleHours: cfg.staleHours });
+  }
   function capturePlayerEntry() {
+    notePlayback();
     const item = Spicetify.Player.data && Spicetify.Player.data.item;
     const artist = item && item.artists && item.artists[0] && item.artists[0].name, title = item && item.name;
     if (!artist || !title) { playerLabelCur = null; return updatePlayerBar(); }
     const uri = item.uri, found = lookup(index, artist, title);
     const copy = (e) => e ? { ...e, recent: e.recent && e.recent.slice() } : null;
     const match = combineMatch({ recording: copy(found.recording), song: copy(found.song) }, typeof uri === 'string' ? streams.get(uri) : null);
-    playerLabelCur = { ...playerLabel(match, Date.now() / 1000, cfg.days, cfg.skipOpts), never: !asMatch(match).song };
+    playerLabelCur = { match, capturedAt: Date.now() / 1000, never: !asMatch(match).song };
     updatePlayerBar();
   }
   function updatePlayerBar() {
@@ -1000,9 +1067,10 @@ if (typeof window !== 'undefined') {
       infoEl = document.createElement('span');
       titleEl.parentNode.insertBefore(infoEl, titleEl.nextSibling);
     }
-    infoEl.className = 'pm-player-info' + (playerLabelCur.never ? ' pm-never' : '');
-    if (infoEl.textContent !== playerLabelCur.short) infoEl.textContent = playerLabelCur.short;
-    infoEl.title = playerLabelCur.tooltip;
+    const label = playerLabel(playerLabelCur.match, playerLabelCur.capturedAt, cfg.days, cfg.skipOpts, currentSyncStatus());
+    infoEl.className = 'pm-player-info' + (playerLabelCur.never ? ' pm-never' : '') + (label.stale ? ' pm-stale' : '');
+    if (infoEl.textContent !== label.short) infoEl.textContent = label.short;
+    infoEl.title = label.tooltip;
   }
 
   // ----- Liked Songs heart (state from LibraryAPI.contains, cached per URI) -----
@@ -1090,7 +1158,10 @@ if (typeof window !== 'undefined') {
   schedule();
   // No teardown: the songchange listener, MutationObserver and setIntervals all live for the
   // whole Spotify session (Spicetify extensions are never unloaded), so none is provided.
-  if (Spicetify.Player && Spicetify.Player.addEventListener) Spicetify.Player.addEventListener('songchange', capturePlayerEntry);
+  if (Spicetify.Player && Spicetify.Player.addEventListener) {
+    Spicetify.Player.addEventListener('songchange', capturePlayerEntry);
+    Spicetify.Player.addEventListener('onplaypause', () => { notePlayback(); updatePlayerBar(); });
+  }
   capturePlayerEntry();
 
   // ----- Settings UI -----
@@ -1100,12 +1171,13 @@ if (typeof window !== 'undefined') {
     const field = (label, id, val, type = 'text') => `<label style="display:flex;flex-direction:column;gap:4px">${escapeHtml(label)}<input id="${escapeHtml(id)}" type="${escapeHtml(type)}" value="${escapeHtml(val)}" style="padding:6px;border-radius:4px;border:1px solid var(--spice-subtext);background:var(--spice-main);color:var(--spice-text)"></label>`;
     const sel = (v) => (cfg.source === v ? ' selected' : '');
     const sourceField = `<label style="display:flex;flex-direction:column;gap:4px">Scrobble source<select id="pm-source" style="padding:6px;border-radius:4px;border:1px solid var(--spice-subtext);background:var(--spice-main);color:var(--spice-text)"><option value="listenbrainz"${sel('listenbrainz')}>ListenBrainz</option><option value="lastfm"${sel('lastfm')}>Last.fm (reads need Last.fm Pro)</option></select></label>`;
-    el.innerHTML = sourceField + field('ListenBrainz username', 'pm-lbuser', cfg.lbUser) + field('Last.fm username', 'pm-user', cfg.user) + field('Last.fm API key', 'pm-key', cfg.key, 'password') + field('Recent = played within N days', 'pm-days', cfg.days, 'number') + field('Mental Jukebox playlist id', 'pm-jukebox', cfg.jukebox) +
+    el.innerHTML = sourceField + field('ListenBrainz username', 'pm-lbuser', cfg.lbUser) + field('Last.fm username', 'pm-user', cfg.user) + field('Last.fm API key', 'pm-key', cfg.key, 'password') + field('Recent = played within N days', 'pm-days', cfg.days, 'number') + field('Quiet-source warning after N hours', 'pm-stale-hours', cfg.staleHours, 'number') + field('Mental Jukebox playlist id', 'pm-jukebox', cfg.jukebox) +
       field('Usually skipped: min starts', 'pm-skipstarts', cfg.skipMinStarts, 'number') + field('Usually skipped: min skip rate %', 'pm-skiprate', cfg.skipMinRate, 'number') +
       `<label style="display:flex;flex-direction:column;gap:4px">Import Spotify streaming history (Streaming_History_Audio_*.json)<input id="pm-import" type="file" multiple accept=".json,application/json"></label><div id="pm-import-status" style="font-size:12px;opacity:.7"></div>` +
       `<div style="display:flex;gap:8px"><button id="pm-save" class="main-buttons-button main-button-primary">Save</button><button id="pm-reset" class="main-buttons-button main-button-secondary">Resync from scratch</button></div><div id="pm-status" style="font-size:12px;opacity:.7"></div>`;
     const $ = (id) => el.querySelector('#' + id);
-    $('pm-status').textContent = `${index.size} keys indexed` + (meta.sync ? ` (full sync ${meta.sync.done.length}/${meta.sync.totalPages} pages)` : '') + (meta.lbSync ? ` (ListenBrainz sync, ${meta.lbSync.pages} pages so far)` : '');
+    const syncText = currentSyncStatus().modalText;
+    $('pm-status').textContent = `${index.size} keys indexed` + (meta.sync ? ` (full sync ${meta.sync.done.length}/${meta.sync.totalPages} pages)` : '') + (meta.lbSync ? ` (ListenBrainz sync, ${meta.lbSync.pages} pages so far)` : '') + ` · ${syncText}`;
     $('pm-import-status').textContent = streamsMeta ? importSummary(streamsMeta) : 'No streaming history imported';
     $('pm-import').onchange = async (ev) => {
       const files = [...ev.target.files];
@@ -1119,10 +1191,10 @@ if (typeof window !== 'undefined') {
       finally { input.disabled = false; input.value = ''; }
     };
     const save = () => {
-      const { values, warning } = readSettings({ source: $('pm-source').value, lbUser: $('pm-lbuser').value, user: $('pm-user').value, key: $('pm-key').value, days: $('pm-days').value, jukebox: $('pm-jukebox').value, skipMinStarts: $('pm-skipstarts').value, skipMinRate: $('pm-skiprate').value });
+      const { values, warning } = readSettings({ source: $('pm-source').value, lbUser: $('pm-lbuser').value, user: $('pm-user').value, key: $('pm-key').value, days: $('pm-days').value, staleHours: $('pm-stale-hours').value, jukebox: $('pm-jukebox').value, skipMinStarts: $('pm-skipstarts').value, skipMinRate: $('pm-skiprate').value });
       Object.keys(values).forEach((k) => cfg.set(k, values[k]));
       if (warning) toast(warning, true);
-      refreshJukebox(); notified = false; version++; schedule();
+      refreshJukebox(); notified = false; version++; schedule(); try { updatePlayerBar(); } catch (_) {}
     };
     $('pm-save').onclick = () => { save(); sync(); Spicetify.PopupModal.hide(); };
     $('pm-reset').onclick = async () => { save(); if (syncing) return toast('Played markers: a sync is running, try again shortly', true); await wipe(); version++; schedule(); sync(); Spicetify.PopupModal.hide(); };
