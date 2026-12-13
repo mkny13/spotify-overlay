@@ -57,7 +57,7 @@ retry in the sync block).
 | Surface | Status | Verified by |
 |---|---|---|
 | Last.fm `user.getRecentTracks` JSON contract — `body.recenttracks.track[]` entries with `artist['#text']`, `name`, `date.uts`; pagination via `@attr.totalPages` and `@attr.nowplaying` skip; error via `body.error` | verified | `scripts/lastfm-smoke.mjs` (live Last.fm API; needs `LASTFM_API_KEY`, not in CI) |
-| Pure logic — `pagesToFetch`, `capMap`, `batchUris`, `applyContains`, `toggleLiked`, `likedLabel`, `escapeHtml`, `trackIdsFromUris`, `planCopy`, `copyName`, `parsePlaylistId`, `planJukeboxAdd`, `jukeboxToast`, `normKey`, `looseKey`, `exactKey`, `parseTrack`, `mergeTracks`, `lookup`, `markerKind`, `formatTooltip`, `playerLabel`, `classifyEntry`, `aggregateEntries`, `isUsuallySkipped`, `combineLast`, `combineMatch`, `importSummary`, `fiberInfo`, `domTrackInfo`, `rowInfo`, `getLikedAnchor`, `checkScanWarnings`, `skipMarkerPlan`, `readSettings`, `syncMode` | verified | `node --test` in `test/` (`test/played-markers.test.js`, `test/playlist-copy.test.js`, `test/security.test.js`, `test/no-secrets.test.js`, `test/docs-drift.test.js`) |
+| Pure logic — `pagesToFetch`, `capMap`, `batchUris`, `applyContains`, `toggleLiked`, `likedLabel`, `escapeHtml`, `trackIdsFromUris`, `planCopy`, `copyName`, `parsePlaylistId`, `planJukeboxAdd`, `jukeboxToast`, `normKey`, `looseKey`, `exactKey`, `parseTrack`, `mergeTracks`, `lookup`, `markerKind`, `formatTooltip`, `playerLabel`, `classifyEntry`, `aggregateEntries`, `isUsuallySkipped`, `combineLast`, `combineMatch`, `importSummary`, `fiberInfo`, `domTrackInfo`, `rowInfo`, `getLikedAnchor`, `checkScanWarnings`, `skipMarkerPlan`, `readSettings`, `syncMode`, `playlistEntry`, `planPlaylistRefresh`, `findInPlaylists` | verified | `node --test` in `test/` (`test/played-markers.test.js`, `test/playlist-copy.test.js`, `test/in-playlists.test.js`, `test/security.test.js`, `test/no-secrets.test.js`, `test/docs-drift.test.js`) |
 
 No DOM selector, CSS theme variable, or LibraryAPI/Spicetify event name or shape is verifiable
 from CI; everything below is **guessed** from Spicetify/Spotify conventions and confirmed only in
@@ -100,10 +100,13 @@ the owner's live Spotify bundle.
 | `LibraryAPI.getTracks({ limit, offset })` | `LibraryAPI.getTracks(...)` | guessed | `{ items: [{ uri, artists[0].name, name }], totalLength }` |
 | `LibraryAPI.getEvents()` + `addListener` | Subscribed to `operation_complete`, `update` | guessed | Event emitter; refetches liked state on fire |
 | `PlaylistAPI.getContents(uri)` | `P.getContents(uri)` | guessed | `{ items: [{ uri }] }` |
+| `PlaylistAPI.getContents(uri, { limit })` | `getContents(uri, { limit: 1e7 })` (In playlists) | guessed | `{ items: [{ uri, name, artists[0].name }] }`; works for followed playlists too |
 | `PlaylistAPI.getMetadata(uri)` | `P.getMetadata(uri)` | guessed | `{ name }` |
 | `PlaylistAPI.add(uri, tracks, opts)` | `P.add(uri, uris, { after: 'end' })` | guessed | Promise |
 | `RootlistAPI.createPlaylist(name, opts)` | `RootlistAPI.createPlaylist(name, { before: 'start' })` | guessed | Playlist URI |
 | `CosmosAsync.get(url)` | `CosmosAsync.get('https://api.spotify.com/v1/tracks?ids=...')` | guessed | `{ tracks: [{ name, artists[0].name }] }` |
+| `CosmosAsync.get(url)` | `/v1/me`, `/v1/me/playlists?limit=50` (In playlists) | guessed | `{ id }`; `{ items: [{ uri, name, owner.id, snapshot_id }], next }` |
+| `Platform.History.push(path)` | `History.push('/playlist/<id>')` (In playlists link) | guessed | Navigates the client |
 | `Player.addEventListener('songchange')` | `Player.addEventListener('songchange', capturePlayerEntry)` | guessed | Fires on track change |
 | `Player.data.item` | Read `item.uri`, `item.name`, `item.artists[0].name` | guessed | `{ uri, name, artists[0].name }` |
 | `Tippy` / `TippyProps` | `Spicetify.Tippy(el, { …TippyProps, content, delay, placement })` | guessed | Tippy.js instance; `el._tippy` |
@@ -114,6 +117,12 @@ the owner's live Spotify bundle.
 | `Keyboard.registerShortcut(opts, handler)` | `Spicetify.Keyboard.registerShortcut({ key, alt }, …)` | guessed | Global shortcut |
 | `LocalStorage.get/set(key)` | `Spicetify.LocalStorage` with `played-markers:` prefix | guessed | String store; keys: `user`, `apikey`, `days`, `jukebox`, `skipMinStarts`, `skipMinRate` |
 | `showNotification(msg, isError)` | `Spicetify.showNotification(m, !!err)` | guessed | Toast notification |
+
+## In playlists
+
+Right-click a track -> "In playlists…". A modal lists every playlist in your library (ones you made and ones you follow) that holds it, in two groups: **This recording** (the same track, or the same artist and full title on another release) and **Other versions of the song** (same song by the normalizer: remasters, live cuts, edits, spelling variants), with the matching titles. Click a playlist name to open it. Read-only.
+
+Track lists are cached in IndexedDB. Each lookup lists your playlists with their snapshot ids (reused for 2 minutes) and re-reads only the ones that changed; "Re-read all" forces a full re-read. The cache also warms up in the background 2 minutes after Spotify starts. A playlist that can't be read is named in the modal as not checked, never reported as "none". If the listing itself fails, the modal says so and answers from the cached lists.
 
 ## Copy by last played
 

@@ -474,8 +474,63 @@ function syncMode(meta) {
   return meta.maxTs ? 'incremental' : 'full-new';
 }
 
+// ----- "In playlists…": which of my playlists contain a track (pure helpers) -----
+
+/** One playlist item ({uri, name, artists[0].name}) -> [uri, "Artist – Title", exactKey, normKey, looseKey]; null without a title. */
+function playlistEntry(item) {
+  const title = item && item.name;
+  if (!title) return null;
+  const artist = item.artists && item.artists[0] ? item.artists[0].name || '' : '';
+  return [item.uri || '', artist ? `${artist} – ${title}` : title, exactKey(artist, title), normKey(artist, title), looseKey(artist, title)];
+}
+
+/**
+ * Which playlists to (re)read. listed: [{uri, snapshot}], cached: Map uri -> {snapshot}. A playlist is reused only when
+ * both sides have the same non-empty snapshot; force re-reads everything. gone = cached playlists no longer listed.
+ */
+function planPlaylistRefresh(listed, cached, { force = false } = {}) {
+  const fetch = [], reuse = [], seen = new Set();
+  for (const p of listed) {
+    seen.add(p.uri);
+    const c = cached.get(p.uri);
+    (!force && c && p.snapshot && c.snapshot === p.snapshot ? reuse : fetch).push(p.uri);
+  }
+  return { fetch, reuse, gone: [...cached.keys()].filter((u) => !seen.has(u)) };
+}
+
+/**
+ * playlists: [{uri, name, owned, entries: playlistEntry()[]}], target: {uri, artist, title}.
+ * recording: playlists holding this track (same URI, or same artist and full title on another release).
+ * other: playlists holding only other versions of the song (same normKey or looseKey: remasters, live cuts, edits),
+ * with the matching titles. Each hit is {uri, name, owned, count, titles}; owned playlists first, then by name.
+ */
+function findInPlaylists(playlists, target) {
+  const has = target.artist && target.title;
+  const kx = has ? exactKey(target.artist, target.title) : null;
+  const kn = has ? normKey(target.artist, target.title) : null;
+  const kl = has ? looseKey(target.artist, target.title) : null;
+  const recording = [], other = [];
+  for (const p of playlists) {
+    let rec = 0, oth = 0;
+    const titles = new Set();
+    for (const e of p.entries || []) {
+      if (!e) continue;
+      if ((target.uri && e[0] === target.uri) || (kx && e[2] === kx)) rec++;
+      else if (kn && (e[3] === kn || e[4] === kl)) { oth++; titles.add(e[1]); }
+    }
+    const hit = { uri: p.uri, name: p.name, owned: !!p.owned };
+    if (rec) recording.push({ ...hit, count: rec, titles: [] });
+    else if (oth) other.push({ ...hit, count: oth, titles: [...titles] });
+  }
+  const order = (a, b) => (b.owned - a.owned) || String(a.name).localeCompare(String(b.name));
+  return { recording: recording.sort(order), other: other.sort(order) };
+}
+
 if (typeof module !== 'undefined') {
   module.exports = {
+    playlistEntry,
+    planPlaylistRefresh,
+    findInPlaylists,
     skipMarkerPlan,
     readSettings,
     syncMode,
@@ -1049,6 +1104,115 @@ if (typeof window !== 'undefined') {
   if (Spicetify.ContextMenu && Spicetify.ContextMenu.Item && Spicetify.PopupModal) {
     new Spicetify.ContextMenu.Item('Copy by last played…', startCopy, (uris) => !!uris && uris.length === 1 && typeof uris[0] === 'string' && (isLikedUri(uris[0]) || isPlaylistUri(uris[0])), undefined, false).register();
   } else log('ContextMenu/PopupModal unavailable; "Copy by last played" not registered');
+
+  // ----- In playlists…: which of my playlists (owned + followed) contain a track. Read-only. -----
+  // Track lists are cached in the 'meta' store under 'pl:<playlist uri>' -> {uri, name, owned, snapshot, entries}.
+  // Each lookup lists the playlists with their snapshot ids and re-reads only the ones that changed.
+  const PL_PREFIX = 'pl:';
+  const plCache = new Map();
+  let plLoaded = false, plListing = null, plRefresh = null;
+  async function loadPlCache() {
+    if (plLoaded) return;
+    const range = IDBKeyRange.bound(PL_PREFIX, PL_PREFIX + '￿');
+    const st = db.transaction('meta', 'readonly').objectStore('meta');
+    const [keys, vals] = await Promise.all([req(st.getAllKeys(range)), req(st.getAll(range))]);
+    keys.forEach((k, i) => plCache.set(String(k).slice(PL_PREFIX.length), vals[i]));
+    plLoaded = true;
+  }
+  async function listPlaylists() { // reused for 2 minutes so repeated lookups stay quick
+    if (plListing && Date.now() - plListing.at < 120000) return plListing.list;
+    const me = await Spicetify.CosmosAsync.get('https://api.spotify.com/v1/me');
+    const list = [];
+    for (let url = 'https://api.spotify.com/v1/me/playlists?limit=50'; url;) {
+      const r = await Spicetify.CosmosAsync.get(url);
+      for (const p of (r && r.items) || []) if (p && p.uri) list.push({ uri: p.uri, name: p.name || 'Playlist', owned: !!(p.owner && me && p.owner.id === me.id), snapshot: p.snapshot_id || '' });
+      url = r && r.next;
+    }
+    plListing = { at: Date.now(), list };
+    return list;
+  }
+  /** Brings plCache up to date. Returns {total, read, failed: [{uri, name, error}]}. */
+  function refreshPlaylists({ force = false, onStatus = () => {} } = {}) {
+    if (plRefresh) return plRefresh; // one refresh at a time; concurrent callers share it
+    plRefresh = (async () => {
+      await loadPlCache();
+      onStatus('Listing your playlists…');
+      if (force) plListing = null;
+      let list;
+      try { list = await listPlaylists(); }
+      catch (e) {
+        if (!plCache.size) throw e;
+        log('playlist listing failed; using the cached lists', e);
+        return { total: plCache.size, read: 0, failed: [], stale: (e && e.message) || String(e) };
+      }
+      const byUri = new Map(list.map((p) => [p.uri, p]));
+      const plan = planPlaylistRefresh(list, plCache, { force });
+      const failed = [];
+      let next = 0, read = 0;
+      const worker = async () => {
+        while (next < plan.fetch.length) {
+          const p = byUri.get(plan.fetch[next++]);
+          try {
+            const c = await Spicetify.Platform.PlaylistAPI.getContents(p.uri, { limit: 1e7 });
+            const rec = { uri: p.uri, name: p.name, owned: p.owned, snapshot: p.snapshot, entries: ((c && c.items) || []).map(playlistEntry).filter(Boolean) };
+            const tx = db.transaction('meta', 'readwrite'); tx.objectStore('meta').put(rec, PL_PREFIX + p.uri); await done(tx);
+            plCache.set(p.uri, rec);
+          } catch (e) { failed.push({ uri: p.uri, name: p.name, error: (e && e.message) || String(e) }); }
+          onStatus(`Reading playlists that changed: ${++read}/${plan.fetch.length}`);
+        }
+      };
+      await Promise.all([worker(), worker(), worker(), worker()]);
+      for (const p of plan.reuse) { const c = plCache.get(p); const l = byUri.get(p); if (c && (c.name !== l.name || c.owned !== l.owned)) Object.assign(c, { name: l.name, owned: l.owned }); }
+      if (plan.gone.length) {
+        const tx = db.transaction('meta', 'readwrite');
+        plan.gone.forEach((u) => { tx.objectStore('meta').delete(PL_PREFIX + u); plCache.delete(u); });
+        await done(tx);
+      }
+      return { total: list.length, read: plan.fetch.length - failed.length, failed };
+    })().finally(() => { plRefresh = null; });
+    return plRefresh;
+  }
+  function openInPlaylists(uri, force = false) {
+    const el = document.createElement('div');
+    el.style.cssText = 'display:flex;flex-direction:column;gap:12px;color:var(--spice-text);font-size:14px;min-width:360px';
+    el.innerHTML = '<div id="pm-pl-status">Looking up the track…</div><div id="pm-pl-body"></div>';
+    const status = el.querySelector('#pm-pl-status'), body = el.querySelector('#pm-pl-body');
+    let target = { uri, artist: '', title: '' };
+    Spicetify.PopupModal.display({ title: 'In playlists', content: el });
+    (async () => {
+      await resolveMeta([uri]);
+      const m = metaCache.get(uri);
+      if (m) target = { uri, artist: m.artist, title: m.title };
+      const label = m ? `${m.artist} – ${m.title}` : uri;
+      const r = await refreshPlaylists({ force, onStatus: (s) => { status.textContent = s; } });
+      const hits = findInPlaylists([...plCache.values()], target);
+      const owned = [...plCache.values()].filter((p) => p.owned).length;
+      const row = (h, extra) => `<li><a href="#" data-uri="${escapeHtml(h.uri)}" style="color:var(--spice-text)">${escapeHtml(h.name)}</a>` +
+        ` <span style="color:var(--spice-subtext);font-size:12px">${h.owned ? 'yours' : 'followed'}${h.count > 1 ? ` · ${h.count}×` : ''}${extra || ''}</span></li>`;
+      const list = (hs, withTitles) => `<ul style="margin:4px 0 0;padding-left:18px;display:flex;flex-direction:column;gap:3px">${hs.map((h) => row(h, withTitles ? ' · ' + escapeHtml(h.titles.join(', ')) : '')).join('')}</ul>`;
+      let html = `<div style="font-weight:600">${escapeHtml(label)}</div>`;
+      html += `<div><div style="font-weight:600">This recording: ${hits.recording.length ? `${hits.recording.length} playlist${hits.recording.length > 1 ? 's' : ''}` : 'none'}</div>${hits.recording.length ? list(hits.recording, false) : ''}</div>`;
+      if (m) html += `<div><div style="font-weight:600">Other versions of the song: ${hits.other.length ? `${hits.other.length} playlist${hits.other.length > 1 ? 's' : ''}` : 'none'}</div>${hits.other.length ? list(hits.other, true) : ''}</div>`;
+      else html += '<div style="color:var(--spice-notification,#e8a317)">Could not read the track\'s artist and title, so only this exact recording was checked.</div>';
+      if (r.stale) html += `<div style="color:var(--spice-notification,#e8a317)">Could not check your playlists for changes (${escapeHtml(r.stale)}), so these results come from the cached lists and may be out of date.</div>`;
+      if (r.failed.length) html += `<div style="color:var(--spice-notification,#e8a317)">Could not read ${r.failed.length} playlist${r.failed.length > 1 ? 's' : ''}, so ${r.failed.length > 1 ? 'they were' : 'it was'} not checked: ${escapeHtml(r.failed.map((f) => f.name).join(', '))}</div>`;
+      html += `<div style="color:var(--spice-subtext);font-size:12px">Checked ${plCache.size} playlists (${owned} yours, ${plCache.size - owned} followed). Re-read ${r.read} that changed since the last lookup. <a href="#" id="pm-pl-force" style="color:var(--spice-subtext)">Re-read all</a></div>`;
+      status.textContent = '';
+      body.innerHTML = html;
+      body.querySelectorAll('a[data-uri]').forEach((a) => {
+        a.onclick = (ev) => {
+          ev.preventDefault();
+          const id = String(a.getAttribute('data-uri')).split(':').pop();
+          if (Spicetify.Platform.History) { Spicetify.Platform.History.push('/playlist/' + id); Spicetify.PopupModal.hide(); }
+        };
+      });
+      body.querySelector('#pm-pl-force').onclick = (ev) => { ev.preventDefault(); openInPlaylists(uri, true); };
+    })().catch((e) => { log('in-playlists failed', e); status.textContent = 'Could not check your playlists: ' + ((e && e.message) || e); });
+  }
+  if (Spicetify.ContextMenu && Spicetify.ContextMenu.Item && Spicetify.PopupModal) {
+    new Spicetify.ContextMenu.Item('In playlists…', (uris) => openInPlaylists(uris[0]), (uris) => !!uris && uris.length === 1 && typeof uris[0] === 'string' && uris[0].startsWith('spotify:track:'), undefined, false).register();
+    setTimeout(() => refreshPlaylists().then((r) => log('playlist cache ready;', r.total, 'playlists,', r.read, 'read,', r.failed.length, 'failed')).catch((e) => log('playlist cache warm-up failed', e)), 2 * 60 * 1000);
+  } else log('ContextMenu/PopupModal unavailable; "In playlists" not registered');
 
   sync();
   refreshJukebox();
