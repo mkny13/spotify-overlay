@@ -1,6 +1,6 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const { normKey, looseKey, exactKey, parseTrack, mergeTracks, lookup, markerKind, formatTooltip, playerLabel, planJukeboxAdd, jukeboxToast, JUKEBOX_DEFAULT_ID, pagesToFetch, capMap, skipMarkerPlan, readSettings, syncMode } = require('../played-markers.js');
+const { normKey, looseKey, exactKey, parseTrack, mergeTracks, lookup, markerKind, formatTooltip, playerLabel, planJukeboxAdd, jukeboxToast, JUKEBOX_DEFAULT_ID, pagesToFetch, capMap, skipMarkerPlan, readSettings, syncMode, lbPage, sourceChange, LB_COUNT } = require('../played-markers.js');
 
 const same = (a, b) => assert.equal(normKey(...a), normKey(...b), `${a} vs ${b}`);
 const differ = (a, b) => assert.notEqual(normKey(...a), normKey(...b), `${a} vs ${b}`);
@@ -602,4 +602,69 @@ test('syncMode', () => {
   assert.equal(syncMode({ sync: null, maxTs: 0 }), 'full-new');
   assert.equal(syncMode({ sync: { to: 1, totalPages: 3, done: [1] }, maxTs: 5 }), 'full-resume');
   assert.equal(syncMode({ sync: null, maxTs: 123 }), 'incremental');
+});
+
+// ----- ListenBrainz (synthetic listens) -----
+const listen = (ts, artist, title, extra = {}) => ({ listened_at: ts, recording_msid: `msid-${ts}-${title}`, track_metadata: { artist_name: artist, track_name: title, ...extra } });
+
+test('parseTrack: ListenBrainz listens', () => {
+  assert.deepEqual(parseTrack(listen(1700000000, 'Test Band', 'Song One')), { artist: 'Test Band', title: 'Song One', ts: 1700000000 });
+  // Spotify-connector listens join every artist; the first credited artist is used, like Spotify scrobbles on Last.fm
+  const joined = listen(1700000001, 'Lead Act, Guest Act', 'Duet', { additional_info: { artist_names: ['Lead Act', 'Guest Act'] } });
+  assert.equal(parseTrack(joined).artist, 'Lead Act');
+  assert.equal(parseTrack(listen(0, 'A', 'B')), null);
+  assert.equal(parseTrack(listen(1700000002, '', 'B')), null);
+  assert.equal(parseTrack({ listened_at: 1700000003, track_metadata: { artist_name: 'A' } }), null);
+});
+
+test('mergeTracks: ListenBrainz and Last.fm entries land on the same keys', () => {
+  const idx = new Map();
+  mergeTracks(idx, [listen(1700000000, 'Test Band', 'Song One - Remastered 2011')], 1700000100);
+  mergeTracks(idx, [{ name: 'Song One', artist: { '#text': 'Test Band' }, date: { uts: '1700000050' } }], 1700000100);
+  const m = lookup(idx, 'Test Band', 'Song One');
+  assert.equal(m.song.count, 2);
+  assert.equal(m.song.last, 1700000050);
+});
+
+test('lbPage: pages backward and keeps listens that share the edge second', () => {
+  const p1 = lbPage([listen(300, 'A', 'x'), listen(200, 'A', 'y'), listen(100, 'A', 'z1')], null);
+  assert.equal(p1.done, false);
+  assert.equal(p1.fresh.length, 3);
+  assert.equal(p1.cursor, 101); // max_ts is exclusive: ask again from the oldest second
+  // the next page repeats z1 (same second) and brings z2 at that second plus an older one
+  const p2 = lbPage([listen(100, 'A', 'z1'), listen(100, 'A', 'z2'), listen(50, 'A', 'w')], p1.edge);
+  assert.deepEqual(p2.fresh.map((l) => l.track_metadata.track_name), ['z2', 'w']);
+  assert.equal(p2.cursor, 51);
+  const p3 = lbPage([listen(50, 'A', 'w')], p2.edge); // only the already-counted edge listen is left
+  assert.equal(p3.done, true);
+  assert.equal(p3.fresh.length, 0);
+  assert.equal(lbPage([], null).done, true);
+  assert.equal(lbPage(undefined, null).done, true);
+  assert.equal(LB_COUNT, 1000);
+});
+
+test('lbPage: an edge second spanning pages keeps every id seen', () => {
+  const p1 = lbPage([listen(10, 'A', 'a'), listen(10, 'A', 'b')], null);
+  const p2 = lbPage([listen(10, 'A', 'a'), listen(10, 'A', 'b'), listen(10, 'A', 'c')], p1.edge);
+  assert.deepEqual(p2.fresh.map((l) => l.track_metadata.track_name), ['c']);
+  assert.deepEqual(p2.edge.ids.length, 3);
+  assert.equal(lbPage([listen(10, 'A', 'a'), listen(10, 'A', 'b'), listen(10, 'A', 'c')], p2.edge).done, true);
+});
+
+test('sourceChange', () => {
+  assert.equal(sourceChange({ user: 'bob' }, 'lastfm', 'bob'), 'keep'); // old databases have no source: Last.fm
+  assert.equal(sourceChange({ user: 'bob' }, 'lastfm', 'eve'), 'wipe');
+  assert.equal(sourceChange({ user: 'bob' }, 'listenbrainz', 'lbbob'), 'switch');
+  assert.equal(sourceChange({ user: 'lbbob', source: 'listenbrainz' }, 'listenbrainz', 'lbbob'), 'keep');
+  assert.equal(sourceChange({ user: 'lbbob', source: 'listenbrainz' }, 'listenbrainz', 'other'), 'wipe');
+  assert.equal(sourceChange({ user: 'lbbob', source: 'listenbrainz' }, 'lastfm', 'bob'), 'switch');
+});
+
+test('readSettings: source and ListenBrainz username', () => {
+  const base = { user: 'bob', key: 'k', days: '30', jukebox: '', skipMinStarts: '5', skipMinRate: '60' };
+  assert.equal(readSettings(base).values.source, 'listenbrainz');
+  assert.equal(readSettings({ ...base, source: 'lastfm' }).values.source, 'lastfm');
+  assert.equal(readSettings({ ...base, source: 'bogus' }).values.source, 'listenbrainz');
+  assert.equal(readSettings({ ...base, lbUser: '  lbbob ' }).values.lbUser, 'lbbob');
+  assert.equal(readSettings(base).values.lbUser, '');
 });
