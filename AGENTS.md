@@ -4,7 +4,7 @@ Canonical repository instructions; `CLAUDE.md` is a one-line `@AGENTS.md` pointe
 file short.
 
 A Spicetify extension (`played-markers.js`) for the Spotify desktop client. It downloads the
-owner's Last.fm scrobble history into IndexedDB and marks tracks in Spotify tracklists: a
+owner's listening history (ListenBrainz listens by default, or Last.fm scrobbles) into IndexedDB and marks tracks in Spotify tracklists: a
 bright dot if played within the last N days, a dim dot if played earlier, and a hover tooltip
 with the last-played date and play count.
 
@@ -13,7 +13,7 @@ with the last-played date and play count.
 - `played-markers.js` — the whole extension, one file, no build step. The top half is pure
   logic (normKey/looseKey, parseTrack, mergeTracks, lookup, markerKind, formatTooltip),
   exported under `module.exports` for tests. Put new logic there and test it. The bottom half
-  is the Spicetify part (IndexedDB, Last.fm sync, DOM decoration, settings modal).
+  is the Spicetify part (IndexedDB, ListenBrainz/Last.fm sync, DOM decoration, settings modal).
 - `test/` — `node --test` unit tests for the pure logic.
 - `scripts/lastfm-smoke.mjs` — read-only check against the live Last.fm API; needs
   `LASTFM_API_KEY` in the environment. Not part of verify.
@@ -37,7 +37,8 @@ Zero dependencies (Node ≥22). No network, secrets or Spotify needed. CI
 - Do not add dependencies or a build step.
 - Spotify's DOM is not observable from CI. Describe any selector/CSS change under
   "Needs a human to check" with what to look for in the live client.
-- Last.fm requests must stay rate-limited (≤5 req/s total) and must not move to a per-track
+- Last.fm requests must stay rate-limited (≤5 req/s total), ListenBrainz requests within its
+  30-per-10-s limit, and must not move to a per-track
   lookup for every row; the local index exists so rows never wait on the network.
 
 ## Mahler workflow

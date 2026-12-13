@@ -1,6 +1,6 @@
 # spotify-overlay: Played markers
 
-Spicetify extension that marks tracks in Spotify tracklists (playlists, albums, artist top tracks, search, liked songs) you have scrobbled on Last.fm.
+Spicetify extension that marks tracks in Spotify tracklists (playlists, albums, artist top tracks, search, liked songs) you have listened to, from your ListenBrainz listens (default) or Last.fm scrobbles.
 
 - bright dot: last played within the past X days (default 30)
 - dim dot: played earlier
@@ -12,7 +12,12 @@ Spicetify extension that marks tracks in Spotify tracklists (playlists, albums, 
 - Mental Jukebox: right-click a track to "Add to Mental Jukebox" (or Alt+J while playing) to append it to your configured playlist; tracks already on the playlist display an `MJ` badge.
 - player-bar last-played label: shows the last-played date and play count for the currently playing track in the player bar (`playerLabel`).
 
-Last.fm is never queried per track. On first run the extension downloads your scrobble history (`user.getRecentTracks`, 200/page, 4 parallel, <=5 req/s) into IndexedDB as a compact `exactKey / normKey / ~looseKey -> {last, count, recent}` map. The sync is resumable if Spotify closes mid-way; afterwards only new scrobbles (`from=<last synced>`) are fetched, every ~10 min.
+Neither service is queried per track. On first run the extension downloads your history into IndexedDB as a compact `exactKey / normKey / ~looseKey -> {last, count, recent}` map. The sync is resumable if Spotify closes mid-way; afterwards only new listens are fetched, every ~10 min.
+
+- **ListenBrainz** (default): `GET /1/user/<name>/listens`, 1,000 per request, walked newest to oldest with `max_ts` (and `min_ts` = newest indexed listen on later syncs), one request at a time spaced 350 ms (ListenBrainz allows 30 per 10 s; a 429 waits for `X-RateLimit-Reset-In`). Public listens need no token. Listens from ListenBrainz's Spotify connector use the first credited artist so keys match Spotify scrobbles on Last.fm.
+- **Last.fm**: `user.getRecentTracks`, 200/page, 4 parallel, <=5 req/s, `from=<last synced>` afterwards. Since December 2026 Last.fm requires a Pro subscription for this call.
+
+Switching source keeps the existing index and continues from its newest entry, so a Last.fm history built earlier stays and ListenBrainz adds what came after. "Resync from scratch" rebuilds the index from the chosen source only.
 
 ## Install
 
@@ -22,7 +27,7 @@ cp played-markers.js ~/.config/spicetify/Extensions/ && spicetify config extensi
 
 ## Settings
 
-Profile menu -> "Played markers settings": Last.fm username (default `mkny13`), API key (required, never stored in the file; kept in Spicetify.LocalStorage), days X, and "Resync from scratch". Changing the username also starts a fresh index. The Mental Jukebox playlist field accepts a bare id, `spotify:playlist:` URI, or open.spotify.com link (an unrecognised value keeps the previous one). The "usually skipped" thresholds configure the minimum starts (default 5) and minimum skip rate % (default 60). Extended streaming history files can also be imported here (see below).
+Profile menu -> "Played markers settings": scrobble source (ListenBrainz or Last.fm), ListenBrainz username (required for ListenBrainz), Last.fm username (default `mkny13`) and API key (required for Last.fm, never stored in the file; kept in Spicetify.LocalStorage), days X, and "Resync from scratch". Changing the username of the active source also starts a fresh index. The Mental Jukebox playlist field accepts a bare id, `spotify:playlist:` URI, or open.spotify.com link (an unrecognised value keeps the previous one). The "usually skipped" thresholds configure the minimum starts (default 5) and minimum skip rate % (default 60). Extended streaming history files can also be imported here (see below).
 
 ## Matching
 
@@ -57,7 +62,7 @@ retry in the sync block).
 | Surface | Status | Verified by |
 |---|---|---|
 | Last.fm `user.getRecentTracks` JSON contract — `body.recenttracks.track[]` entries with `artist['#text']`, `name`, `date.uts`; pagination via `@attr.totalPages` and `@attr.nowplaying` skip; error via `body.error` | verified | `scripts/lastfm-smoke.mjs` (live Last.fm API; needs `LASTFM_API_KEY`, not in CI) |
-| Pure logic — `pagesToFetch`, `capMap`, `batchUris`, `applyContains`, `toggleLiked`, `likedLabel`, `escapeHtml`, `trackIdsFromUris`, `planCopy`, `copyName`, `parsePlaylistId`, `planJukeboxAdd`, `jukeboxToast`, `normKey`, `looseKey`, `exactKey`, `parseTrack`, `mergeTracks`, `lookup`, `markerKind`, `formatTooltip`, `playerLabel`, `classifyEntry`, `aggregateEntries`, `isUsuallySkipped`, `combineLast`, `combineMatch`, `importSummary`, `fiberInfo`, `domTrackInfo`, `rowInfo`, `getLikedAnchor`, `checkScanWarnings`, `skipMarkerPlan`, `readSettings`, `syncMode`, `playlistEntry`, `planPlaylistRefresh`, `findInPlaylists` | verified | `node --test` in `test/` (`test/played-markers.test.js`, `test/playlist-copy.test.js`, `test/in-playlists.test.js`, `test/security.test.js`, `test/no-secrets.test.js`, `test/docs-drift.test.js`) |
+| Pure logic — `pagesToFetch`, `capMap`, `batchUris`, `applyContains`, `toggleLiked`, `likedLabel`, `escapeHtml`, `trackIdsFromUris`, `planCopy`, `copyName`, `parsePlaylistId`, `planJukeboxAdd`, `jukeboxToast`, `normKey`, `looseKey`, `exactKey`, `parseTrack`, `mergeTracks`, `lookup`, `markerKind`, `formatTooltip`, `playerLabel`, `classifyEntry`, `aggregateEntries`, `isUsuallySkipped`, `combineLast`, `combineMatch`, `importSummary`, `fiberInfo`, `domTrackInfo`, `rowInfo`, `getLikedAnchor`, `checkScanWarnings`, `skipMarkerPlan`, `readSettings`, `syncMode`, `lbPage`, `sourceChange`, `playlistEntry`, `planPlaylistRefresh`, `findInPlaylists` | verified | `node --test` in `test/` (`test/played-markers.test.js`, `test/playlist-copy.test.js`, `test/in-playlists.test.js`, `test/security.test.js`, `test/no-secrets.test.js`, `test/docs-drift.test.js`) |
 
 No DOM selector, CSS theme variable, or LibraryAPI/Spicetify event name or shape is verifiable
 from CI; everything below is **guessed** from Spicetify/Spotify conventions and confirmed only in
@@ -115,7 +120,7 @@ the owner's live Spotify bundle.
 | `Menu.Item(name, action)` | `new Spicetify.Menu.Item(...)` | guessed | Profile-menu item |
 | `ContextMenu.Item(name, action, predicate)` | `new Spicetify.ContextMenu.Item(...)` | guessed | Right-click menu item |
 | `Keyboard.registerShortcut(opts, handler)` | `Spicetify.Keyboard.registerShortcut({ key, alt }, …)` | guessed | Global shortcut |
-| `LocalStorage.get/set(key)` | `Spicetify.LocalStorage` with `played-markers:` prefix | guessed | String store; keys: `user`, `apikey`, `days`, `jukebox`, `skipMinStarts`, `skipMinRate` |
+| `LocalStorage.get/set(key)` | `Spicetify.LocalStorage` with `played-markers:` prefix | guessed | String store; keys: `user`, `apikey`, `source`, `lbUser`, `days`, `jukebox`, `skipMinStarts`, `skipMinRate` |
 | `showNotification(msg, isError)` | `Spicetify.showNotification(m, !!err)` | guessed | Toast notification |
 
 ## In playlists

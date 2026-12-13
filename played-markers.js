@@ -57,12 +57,23 @@ function exactKey(artist, title) {
   return '=' + cleanString(artist, { artist: true }) + '|' + t;
 }
 
-/** One raw Last.fm track -> {artist,title,ts}, or null for now-playing / undated entries. */
+/**
+ * One raw Last.fm track or ListenBrainz listen -> {artist,title,ts}, or null for now-playing / undated entries.
+ * ListenBrainz listens from its Spotify connector carry every artist joined in artist_name ("A, B"); the first of
+ * additional_info.artist_names is used instead, matching what Spotify scrobbles to Last.fm, so keys agree.
+ */
 function parseTrack(t) {
+  if (t && t.track_metadata) {
+    const m = t.track_metadata, ts = Number(t.listened_at);
+    const names = m.additional_info && m.additional_info.artist_names;
+    const artist = (Array.isArray(names) && names[0]) || m.artist_name;
+    if (!(ts > 0) || !artist || !m.track_name) return null;
+    return { artist, title: m.track_name, ts };
+  }
   if (!t || (t['@attr'] && t['@attr'].nowplaying) || !t.date || !t.date.uts) return null;
   const ts = Number(t.date.uts);
   const artist = t.artist && (t.artist['#text'] || t.artist.name);
-  if (!ts || !artist || !t.name) return null;
+  if (!(ts > 0) || !artist || !t.name) return null;
   return { artist, title: t.name, ts };
 }
 
@@ -455,6 +466,8 @@ function readSettings(form) {
     skipMinRate: form.skipMinRate,
     user: String(form.user || '').trim() || 'mkny13',
     apikey: String(form.key || '').trim(),
+    source: form.source === 'lastfm' ? 'lastfm' : 'listenbrainz',
+    lbUser: String(form.lbUser || '').trim(),
     days: form.days,
   };
   let warning = null;
@@ -466,6 +479,32 @@ function readSettings(form) {
     else warning = 'Jukebox playlist id not recognised; keeping the previous one';
   }
   return { values, warning };
+}
+
+// ----- ListenBrainz paging (pure) -----
+const LB_COUNT = 1000; // API maximum per request
+
+/**
+ * One ListenBrainz page (newest first, fetched with max_ts=cursor) -> {fresh, done, cursor, edge}.
+ * max_ts is exclusive, so the next request asks from the oldest second + 1 to not lose listens sharing that second;
+ * `edge` remembers which listens at that second were already counted so they are not counted twice.
+ */
+function lbPage(listens, edge) {
+  const list = Array.isArray(listens) ? listens : [];
+  const id = (l) => l.listened_at + '|' + (l.recording_msid || (l.track_metadata && l.track_metadata.track_name) || '');
+  const seen = edge && edge.ids ? new Set(edge.ids) : new Set();
+  const fresh = list.filter((l) => !(edge && l.listened_at === edge.ts && seen.has(id(l))));
+  if (!fresh.length) return { fresh, done: true, cursor: null, edge: null };
+  const oldest = list[list.length - 1].listened_at;
+  const ids = list.filter((l) => l.listened_at === oldest).map(id);
+  if (edge && oldest === edge.ts) edge.ids.forEach((x) => { if (!ids.includes(x)) ids.push(x); });
+  return { fresh, done: false, cursor: oldest + 1, edge: { ts: oldest, ids } };
+}
+
+/** What a source/user change does to the index: 'keep', 'switch' (keep the index, continue from its newest scrobble) or 'wipe'. */
+function sourceChange(meta, source, user) {
+  if ((meta.source || 'lastfm') !== source) return 'switch';
+  return meta.user === user ? 'keep' : 'wipe';
 }
 
 // Which sync to run: a resumable full sync is pinned in meta.sync; no maxTs means nothing synced yet.
@@ -534,6 +573,9 @@ if (typeof module !== 'undefined') {
     skipMarkerPlan,
     readSettings,
     syncMode,
+    lbPage,
+    sourceChange,
+    LB_COUNT,
     pagesToFetch,
     capMap,
     batchUris,
@@ -586,6 +628,9 @@ if (typeof window !== 'undefined') {
   const cfg = {
     get user() { return LS.get(PREFIX + 'user') || 'mkny13'; },
     get key() { return LS.get(PREFIX + 'apikey') || ''; },
+    get source() { return LS.get(PREFIX + 'source') === 'lastfm' ? 'lastfm' : 'listenbrainz'; },
+    get lbUser() { return LS.get(PREFIX + 'lbUser') || ''; },
+    get identity() { return this.source === 'lastfm' ? this.user : this.lbUser; },
     get jukebox() { return parsePlaylistId(LS.get(PREFIX + 'jukebox') || '') || JUKEBOX_DEFAULT_ID; },
     get skipMinStarts() { const n = parseInt(LS.get(PREFIX + 'skipMinStarts'), 10); return n > 0 ? n : DEFAULT_SKIP_MIN_STARTS; },
     get skipMinRate() { const n = parseFloat(LS.get(PREFIX + 'skipMinRate')); return n > 0 ? n : DEFAULT_SKIP_MIN_RATE; },
@@ -618,7 +663,8 @@ if (typeof window !== 'undefined') {
   const index = new Map();
   const streams = new Map(); // uri -> {starts,plays,skips,msPlayed,last}
   let streamsMeta = null; // {files, plays, tracks, firstYear, lastYear, importedAt}
-  const meta = { maxTs: 0, user: cfg.user, sync: null }; // sync: {to,totalPages,done:[...]} while a full sync is in progress
+  const meta = { maxTs: 0, user: cfg.user, sync: null }; // sync: {to,totalPages,done:[...]} while a Last.fm full sync is in progress;
+  // lbSync: {min,cursor,edge} while a ListenBrainz pull is in progress; source: 'lastfm' (also when absent) | 'listenbrainz'
   {
     const tx = db.transaction(['idx', 'meta'], 'readonly');
     const [keys, vals, m] = await Promise.all([req(tx.objectStore('idx').getAllKeys()), req(tx.objectStore('idx').getAll()), req(tx.objectStore('meta').get('state'))]);
@@ -641,9 +687,9 @@ if (typeof window !== 'undefined') {
     dirty.clear();
   }
   async function wipe() {
-    index.clear(); Object.assign(meta, { maxTs: 0, user: cfg.user, sync: null });
+    index.clear(); Object.assign(meta, { maxTs: 0, user: cfg.identity, source: cfg.source, sync: null, lbSync: null });
     const tx = db.transaction(['idx', 'meta'], 'readwrite');
-    tx.objectStore('idx').clear(); tx.objectStore('meta').delete('state'); // Last.fm only: 'streamsMeta' and the streams store stay
+    tx.objectStore('idx').clear(); tx.objectStore('meta').delete('state'); // scrobble index only: 'streamsMeta' and the streams store stay
     await done(tx);
   }
   /** Replace the whole streams store (clear + put) and its summary in one transaction. */
@@ -703,6 +749,52 @@ if (typeof window !== 'undefined') {
     }
   }
 
+  // ----- ListenBrainz client: public listens, no token needed. ListenBrainz allows 30 requests per 10 s,
+  // so requests are spaced 350 ms apart; a 429 waits for X-RateLimit-Reset-In; 5xx / network retry with backoff -----
+  async function lb(params) {
+    const url = 'https://api.listenbrainz.org/1/user/' + encodeURIComponent(cfg.lbUser) + '/listens?' + new URLSearchParams({ count: String(LB_COUNT), ...params });
+    for (let attempt = 0; ; attempt++) {
+      const at = Math.max(Date.now(), nextSlot); nextSlot = at + 350;
+      await sleep(at - Date.now());
+      let wait = Math.min(30000, 1000 * 2 ** attempt);
+      try {
+        const res = await fetch(url);
+        const body = await res.json().catch(() => ({}));
+        if (res.ok && body.payload) return body.payload.listens || [];
+        const retryable = res.status >= 500 || res.status === 429;
+        if (!retryable || attempt >= 6) throw new Error(`ListenBrainz ${res.status} ${body.error || ''}`.trim());
+        const reset = parseInt(res.headers.get('X-RateLimit-Reset-In'), 10);
+        if (res.status === 429 && reset >= 0) wait = (reset + 1) * 1000;
+      } catch (e) {
+        if (e.message.startsWith('ListenBrainz') || attempt >= 6) throw e; // non-retryable API error, or out of retries
+      }
+      await sleep(wait);
+    }
+  }
+
+  /** Walk listens newest -> oldest from now down to meta.maxTs (exclusive), or all of them on a first sync. Resumable via meta.lbSync. */
+  async function syncListenBrainz(dirty) {
+    if (!meta.lbSync) meta.lbSync = { min: meta.maxTs || 0, cursor: Math.floor(Date.now() / 1000) + 1, edge: null, full: !meta.maxTs, pages: 0 };
+    const st = meta.lbSync;
+    if (st.full && !st.pages) toast('Played markers: downloading your ListenBrainz history in the background');
+    for (;;) {
+      const params = { max_ts: String(st.cursor) };
+      if (st.min) params.min_ts = String(st.min);
+      const p = lbPage(await lb(params), st.edge);
+      if (p.fresh.length) {
+        const r = mergeTracks(index, p.fresh);
+        r.dirty.forEach((k) => dirty.add(k));
+        meta.maxTs = Math.max(meta.maxTs, r.maxTs);
+      }
+      if (p.done) break;
+      st.cursor = p.cursor; st.edge = p.edge; st.pages++;
+      await flush(dirty); // keys + cursor commit together, so a restart resumes here
+      if (st.full && st.pages % 20 === 0) toast(`Played markers: synced about ${(st.pages * LB_COUNT).toLocaleString('en-US')} listens`);
+    }
+    meta.lbSync = null; await flush(dirty);
+    if (st.full) toast(`Played markers: sync complete (${index.size} keys)`);
+  }
+
   // ----- Sync -----
   let syncing = false, version = 0, notified = false;
   const toast = (m, err) => Spicetify.showNotification(m, !!err);
@@ -733,11 +825,19 @@ if (typeof window !== 'undefined') {
 
   async function sync() {
     if (syncing) return;
-    if (!cfg.key) { if (!notified) { notified = true; toast('Played markers: set your Last.fm API key in the profile menu', true); } return; }
-    if (meta.user !== cfg.user) await wipe();
+    const lastfm = cfg.source === 'lastfm';
+    const missing = lastfm ? (!cfg.key && 'Last.fm API key') : (!cfg.lbUser && 'ListenBrainz username');
+    if (missing) { if (!notified) { notified = true; toast(`Played markers: set your ${missing} in the profile menu`, true); } return; }
+    const change = sourceChange(meta, cfg.source, cfg.identity);
+    if (change === 'wipe') await wipe();
+    else if (change === 'switch') { // keep what is indexed; the new source continues from its newest scrobble
+      Object.assign(meta, { source: cfg.source, user: cfg.identity, sync: null, lbSync: null });
+      await flush(new Set());
+    }
     syncing = true;
     const dirty = new Set();
     try {
+      if (!lastfm) { await syncListenBrainz(dirty); version++; schedule(); refreshJukebox(); return; }
       const mode = syncMode(meta);
       if (mode !== 'incremental') { // full (or resumed) sync, pinned with `to` so page numbers stay stable
         if (mode === 'full-new') {
@@ -998,12 +1098,14 @@ if (typeof window !== 'undefined') {
     const el = document.createElement('div');
     el.style.cssText = 'display:flex;flex-direction:column;gap:12px;color:var(--spice-text)';
     const field = (label, id, val, type = 'text') => `<label style="display:flex;flex-direction:column;gap:4px">${escapeHtml(label)}<input id="${escapeHtml(id)}" type="${escapeHtml(type)}" value="${escapeHtml(val)}" style="padding:6px;border-radius:4px;border:1px solid var(--spice-subtext);background:var(--spice-main);color:var(--spice-text)"></label>`;
-    el.innerHTML = field('Last.fm username', 'pm-user', cfg.user) + field('Last.fm API key', 'pm-key', cfg.key, 'password') + field('Recent = played within N days', 'pm-days', cfg.days, 'number') + field('Mental Jukebox playlist id', 'pm-jukebox', cfg.jukebox) +
+    const sel = (v) => (cfg.source === v ? ' selected' : '');
+    const sourceField = `<label style="display:flex;flex-direction:column;gap:4px">Scrobble source<select id="pm-source" style="padding:6px;border-radius:4px;border:1px solid var(--spice-subtext);background:var(--spice-main);color:var(--spice-text)"><option value="listenbrainz"${sel('listenbrainz')}>ListenBrainz</option><option value="lastfm"${sel('lastfm')}>Last.fm (reads need Last.fm Pro)</option></select></label>`;
+    el.innerHTML = sourceField + field('ListenBrainz username', 'pm-lbuser', cfg.lbUser) + field('Last.fm username', 'pm-user', cfg.user) + field('Last.fm API key', 'pm-key', cfg.key, 'password') + field('Recent = played within N days', 'pm-days', cfg.days, 'number') + field('Mental Jukebox playlist id', 'pm-jukebox', cfg.jukebox) +
       field('Usually skipped: min starts', 'pm-skipstarts', cfg.skipMinStarts, 'number') + field('Usually skipped: min skip rate %', 'pm-skiprate', cfg.skipMinRate, 'number') +
       `<label style="display:flex;flex-direction:column;gap:4px">Import Spotify streaming history (Streaming_History_Audio_*.json)<input id="pm-import" type="file" multiple accept=".json,application/json"></label><div id="pm-import-status" style="font-size:12px;opacity:.7"></div>` +
       `<div style="display:flex;gap:8px"><button id="pm-save" class="main-buttons-button main-button-primary">Save</button><button id="pm-reset" class="main-buttons-button main-button-secondary">Resync from scratch</button></div><div id="pm-status" style="font-size:12px;opacity:.7"></div>`;
     const $ = (id) => el.querySelector('#' + id);
-    $('pm-status').textContent = `${index.size} keys indexed` + (meta.sync ? ` (full sync ${meta.sync.done.length}/${meta.sync.totalPages} pages)` : '');
+    $('pm-status').textContent = `${index.size} keys indexed` + (meta.sync ? ` (full sync ${meta.sync.done.length}/${meta.sync.totalPages} pages)` : '') + (meta.lbSync ? ` (ListenBrainz sync, ${meta.lbSync.pages} pages so far)` : '');
     $('pm-import-status').textContent = streamsMeta ? importSummary(streamsMeta) : 'No streaming history imported';
     $('pm-import').onchange = async (ev) => {
       const files = [...ev.target.files];
@@ -1017,7 +1119,7 @@ if (typeof window !== 'undefined') {
       finally { input.disabled = false; input.value = ''; }
     };
     const save = () => {
-      const { values, warning } = readSettings({ user: $('pm-user').value, key: $('pm-key').value, days: $('pm-days').value, jukebox: $('pm-jukebox').value, skipMinStarts: $('pm-skipstarts').value, skipMinRate: $('pm-skiprate').value });
+      const { values, warning } = readSettings({ source: $('pm-source').value, lbUser: $('pm-lbuser').value, user: $('pm-user').value, key: $('pm-key').value, days: $('pm-days').value, jukebox: $('pm-jukebox').value, skipMinStarts: $('pm-skipstarts').value, skipMinRate: $('pm-skiprate').value });
       Object.keys(values).forEach((k) => cfg.set(k, values[k]));
       if (warning) toast(warning, true);
       refreshJukebox(); notified = false; version++; schedule();
