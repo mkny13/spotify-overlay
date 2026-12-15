@@ -1,6 +1,11 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const { parseTracksResponse, base62ToHex, trackFromSpclient, albumTracksFromGraphQL } = require('../played-markers.js');
+const { parseTracksResponse, base62ToHex, trackFromSpclient, protoFields, albumTracksFromGraphQL } = require('../played-markers.js');
+
+// Tiny protobuf writer for synthetic fixtures.
+const vint = (n) => { const o = []; do { let c = n % 128; n = Math.floor(n / 128); if (n) c |= 128; o.push(c); } while (n); return o; };
+const fld = (f, v) => typeof v === 'number' ? [...vint(f * 8), ...vint(v)] : (() => { const b = typeof v === 'string' ? [...new TextEncoder().encode(v)] : v; return [...vint(f * 8 + 2), ...vint(b.length), ...b]; })();
+const msg = (...parts) => parts.flat();
 
 // Synthetic data only.
 const A = '0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ';
@@ -15,18 +20,29 @@ test('parseTracksResponse: maps by batch position; an error body throws', () => 
 });
 
 test('base62ToHex: round-trips 32-char hex gids; rejects non-ids', () => {
-  for (const hex of ['00000000000000000000000000000001', '0123456789abcdef0123456789abcdef', 'ffffffffffffffffffffffffffffffff']) assert.equal(base62ToHex(hexToBase62(hex)), hex);
+  for (const hex of ['0'.repeat(31) + '1', '0123456789abcdef'.repeat(2), 'f'.repeat(32)]) assert.equal(base62ToHex(hexToBase62(hex)), hex);
   assert.equal(base62ToHex('short'), null);
   assert.equal(base62ToHex('!!!!!!!!!!!!!!!!!!!!!!'), null);
   assert.equal(base62ToHex(undefined), null);
   assert.equal(base62ToHex('zzzzzzzzzzzzzzzzzzzzzz'.replace(/z/g, 'Z')), null); // above 128 bits
 });
 
-test('trackFromSpclient: name, first artist and ISRC; null when incomplete', () => {
-  assert.deepEqual(trackFromSpclient({ name: 'Song A', artist: [{ name: 'Band' }, { name: 'Guest' }], external_id: [{ type: 'isrc', id: 'XX0000000001' }] }), { artist: 'Band', title: 'Song A', isrc: 'XX0000000001' });
-  assert.deepEqual(trackFromSpclient({ name: 'Song A', artist: [{ name: 'Band' }] }), { artist: 'Band', title: 'Song A', isrc: null });
-  assert.equal(trackFromSpclient({ name: 'Song A' }), null);
+test('trackFromSpclient: decodes name, first artist and ISRC from protobuf; null when incomplete', () => {
+  const track = Uint8Array.from(msg(
+    fld(1, [1, 2, 3, 4]), fld(2, 'Song A'), fld(3, msg(fld(2, 'Album'))), fld(4, msg(fld(1, [9]), fld(2, 'Band'))), fld(4, msg(fld(2, 'Guest'))),
+    fld(7, 427146), fld(10, msg(fld(1, 'isrc'), fld(2, 'XX0000000001'))), fld(27, 'Song A'),
+  ));
+  assert.deepEqual(trackFromSpclient(track), { artist: 'Band', title: 'Song A', isrc: 'XX0000000001' });
+  assert.deepEqual(trackFromSpclient(Uint8Array.from(msg(fld(2, 'Song A'), fld(4, msg(fld(2, 'Band')))))), { artist: 'Band', title: 'Song A', isrc: null });
+  assert.equal(trackFromSpclient(Uint8Array.from(fld(2, 'Song A'))), null);
+  assert.equal(trackFromSpclient(new Uint8Array()), null);
   assert.equal(trackFromSpclient(null), null);
+});
+
+test('protoFields: varints over 2^31, skips fixed64/fixed32, rejects truncation', () => {
+  assert.deepEqual(protoFields(Uint8Array.from(fld(17, 413146860123))), [[17, 413146860123]]);
+  assert.deepEqual(protoFields(Uint8Array.from([...vint(3 * 8 + 1), 1, 2, 3, 4, 5, 6, 7, 8, ...vint(4 * 8 + 5), 1, 2, 3, 4, ...fld(5, 7)])), [[5, 7]]);
+  assert.throws(() => protoFields(Uint8Array.from([...vint(2 * 8 + 2), 10, 65])), /truncated/);
 });
 
 test('albumTracksFromGraphQL: tracks and total; errors throw', () => {

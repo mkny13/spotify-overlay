@@ -795,12 +795,40 @@ function base62ToHex(id) {
   return hex.length > 32 ? null : hex.padStart(32, '0');
 }
 
-/** Client metadata endpoint (spclient metadata/4/track) response -> {artist, title, isrc}, or null. */
-function trackFromSpclient(r) {
-  if (!r || !r.name) return null;
-  const artist = r.artist && r.artist[0] && r.artist[0].name;
-  const ext = (r.external_id || []).find((x) => x && String(x.type).toLowerCase() === 'isrc');
-  return artist ? { artist, title: r.name, isrc: (ext && ext.id) || null } : null;
+/** Minimal protobuf reader: bytes -> [[field, value]], value a number (varint) or Uint8Array (length-delimited). */
+function protoFields(b) {
+  const out = [];
+  let i = 0;
+  const varint = () => { let x = 0, sh = 0, c; do { if (i >= b.length) throw new Error('truncated protobuf'); c = b[i++]; x += (c & 127) * 2 ** sh; sh += 7; } while (c & 128); return x; };
+  while (i < b.length) {
+    const key = varint(), f = Math.floor(key / 8), w = key & 7;
+    if (w === 0) out.push([f, varint()]);
+    else if (w === 2) { const n = varint(); if (i + n > b.length) throw new Error('truncated protobuf'); out.push([f, b.subarray(i, i + n)]); i += n; }
+    else if (w === 1) i += 8;
+    else if (w === 5) i += 4;
+    else throw new Error('unsupported protobuf wire type ' + w);
+  }
+  return out;
+}
+
+/**
+ * Client metadata endpoint (spclient metadata/4/track/<hex gid>, protobuf) -> {artist, title, isrc}, or null.
+ * Track fields: 2 name, 4 artist (repeated; 2 name), 10 external_id (repeated; 1 type, 2 id).
+ */
+function trackFromSpclient(bytes) {
+  if (!bytes || !bytes.length) return null;
+  const td = new TextDecoder();
+  const str = (v) => (v instanceof Uint8Array ? td.decode(v) : null);
+  let title = null, artist = null, isrc = null;
+  for (const [f, v] of protoFields(bytes)) {
+    if (f === 2 && title === null) title = str(v);
+    else if (f === 4 && artist === null && v instanceof Uint8Array) { const n = protoFields(v).find(([g]) => g === 2); artist = n ? str(n[1]) : null; }
+    else if (f === 10 && isrc === null && v instanceof Uint8Array) {
+      const sub = protoFields(v), t = sub.find(([g]) => g === 1), id = sub.find(([g]) => g === 2);
+      if (t && id && String(str(t[1])).toLowerCase() === 'isrc') isrc = str(id[1]);
+    }
+  }
+  return title && artist ? { artist, title, isrc } : null;
 }
 
 /** GraphQL queryAlbumTracks response -> {tracks: [{uri, artist, title}], total}. Throws on GraphQL errors. */
@@ -821,6 +849,7 @@ if (typeof module !== 'undefined') {
     parseTracksResponse,
     base62ToHex,
     trackFromSpclient,
+    protoFields,
     albumTracksFromGraphQL,
     playlistEntry,
     planPlaylistRefresh,
@@ -1210,7 +1239,8 @@ if (typeof window !== 'undefined') {
   document.head.appendChild(style);
 
   const metaCache = new Map(); // uri -> {artist,title,isrc}
-  // The web API can refuse with an error body (seen on Spotify 1.3.14). After a refusal it is skipped for 10 minutes
+  // The web API refuses the client's token with 429 "API rate limit exceeded" on every call (Spotify-side since ~Dec 2025;
+  // spicetify/cli#3670, closed as not fixable in Spicetify). After a refusal it is skipped for 10 minutes
   // and the client's own endpoints answer instead: spclient metadata (has the ISRC), then GraphQL getTrack (no ISRC).
   let webApiDownUntil = 0;
   const webApiUp = () => Date.now() >= webApiDownUntil;
@@ -1218,8 +1248,13 @@ if (typeof window !== 'undefined') {
   async function clientTrackMeta(uri) {
     const hex = base62ToHex(uri.split(':').pop());
     if (hex) {
-      try { const t = trackFromSpclient(await Spicetify.CosmosAsync.get(`https://spclient.wg.spotify.com/metadata/4/track/${hex}?market=from_token`)); if (t) return t; }
-      catch (e) { log('client track metadata failed', e); }
+      try { // protobuf, so a plain fetch with the client's own token (CosmosAsync parses JSON only)
+        const tok = Spicetify.Platform.AuthorizationAPI.getState().token.accessToken;
+        const res = await fetch(`https://spclient.wg.spotify.com/metadata/4/track/${hex}?market=from_token`, { headers: { Authorization: 'Bearer ' + tok } });
+        if (!res.ok) throw new Error('spclient metadata ' + res.status);
+        const t = trackFromSpclient(new Uint8Array(await res.arrayBuffer()));
+        if (t) return t;
+      } catch (e) { log('client track metadata failed', e); }
     }
     const G = Spicetify.GraphQL;
     if (G && G.Request && G.Definitions && G.Definitions.getTrack) {
