@@ -593,15 +593,21 @@ function playlistEntry(item) {
 }
 
 /**
- * Which playlists to (re)read. listed: [{uri, snapshot}], cached: Map uri -> {snapshot}. A playlist is reused only when
- * both sides have the same non-empty snapshot; force re-reads everything. gone = cached playlists no longer listed.
+ * Which playlists to (re)read. listed: [{uri, snapshot}], cached: Map uri -> {snapshot, readAt}. A playlist is reused when
+ * both sides have the same non-empty snapshot (a weak one, p.weak, also needs the copy read within maxAgeSec of now, in s),
+ * or, without a snapshot, when its copy was read within maxAgeSec.
+ * force re-reads everything. gone = cached playlists no longer listed.
  */
-function planPlaylistRefresh(listed, cached, { force = false } = {}) {
+function planPlaylistRefresh(listed, cached, { force = false, now = 0, maxAgeSec = 0 } = {}) {
   const fetch = [], reuse = [], seen = new Set();
   for (const p of listed) {
     seen.add(p.uri);
     const c = cached.get(p.uri);
-    (!force && c && p.snapshot && c.snapshot === p.snapshot ? reuse : fetch).push(p.uri);
+    // A weak snapshot (the client's own list has only the track count) also needs a copy read within maxAgeSec,
+    // so an edit that keeps the count is picked up at most maxAgeSec later. No snapshot: age alone decides.
+    const young = maxAgeSec > 0 && c && c.readAt >= now - maxAgeSec;
+    const fresh = c && (p.snapshot ? c.snapshot === p.snapshot && (!p.weak || young) : young);
+    (!force && fresh ? reuse : fetch).push(p.uri);
   }
   return { fetch, reuse, gone: [...cached.keys()].filter((u) => !seen.has(u)) };
 }
@@ -614,9 +620,14 @@ function planPlaylistRefresh(listed, cached, { force = false } = {}) {
  */
 function findInPlaylists(playlists, target) {
   const has = target.artist && target.title;
-  const kx = has ? exactKey(target.artist, target.title) : null;
-  const kn = has ? normKey(target.artist, target.title) : null;
-  const kl = has ? looseKey(target.artist, target.title) : null;
+  let kx = has ? exactKey(target.artist, target.title) : null;
+  let kn = has ? normKey(target.artist, target.title) : null;
+  let kl = has ? looseKey(target.artist, target.title) : null;
+  let label = has ? `${target.artist} – ${target.title}` : null;
+  if (!has && target.uri) { // no artist/title: borrow the keys of a playlist entry with the same URI
+    const e = playlistEntryFor(playlists, target.uri);
+    if (e) [, label, kx, kn, kl] = e;
+  }
   const recording = [], other = [];
   for (const p of playlists) {
     let rec = 0, oth = 0;
@@ -631,7 +642,48 @@ function findInPlaylists(playlists, target) {
     else if (oth) other.push({ ...hit, count: oth, titles: [...titles] });
   }
   const order = (a, b) => (b.owned - a.owned) || String(a.name).localeCompare(String(b.name));
-  return { recording: recording.sort(order), other: other.sort(order) };
+  return { recording: recording.sort(order), other: other.sort(order), label, matchedSong: !!kn };
+}
+
+/** First cached playlist entry with this track URI, or null. */
+function playlistEntryFor(playlists, uri) {
+  for (const p of playlists) for (const e of p.entries || []) if (e && e[0] === uri) return e;
+  return null;
+}
+
+/** One /v1/me/playlists page -> {list, next}. Throws when the response has no items array (an error body is not an empty library). */
+function parsePlaylistPage(r, meId) {
+  if (!r || !Array.isArray(r.items)) throw new Error('Spotify web API: ' + ((r && r.error && (r.error.message || r.error.status)) || 'no playlist list in the response'));
+  const list = [];
+  for (const p of r.items) if (p && p.uri) list.push({ uri: p.uri, name: p.name || 'Playlist', owned: !!(meId && p.owner && p.owner.id === meId), snapshot: p.snapshot_id || '' });
+  return { list, next: r.next || null };
+}
+
+/** RootlistAPI.getContents() items (playlists and nested folders) -> [{uri, name, owned, snapshot: 'n:<track count>', weak: true}]. */
+function rootlistPlaylists(items, username) {
+  const out = [], seen = new Set();
+  const walk = (xs) => {
+    for (const i of xs || []) {
+      if (!i) continue;
+      if (i.type === 'folder') walk(i.items);
+      else if (i.type === 'playlist' && i.uri && !seen.has(i.uri)) {
+        seen.add(i.uri);
+        const owned = typeof i.isOwnedBySelf === 'boolean' ? i.isOwnedBySelf : !!(username && i.owner && i.owner.username === username);
+        out.push({ uri: i.uri, name: i.name || 'Playlist', owned, snapshot: typeof i.totalLength === 'number' ? 'n:' + i.totalLength : '', weak: true });
+      }
+    }
+  };
+  walk(items);
+  return out;
+}
+
+/** GraphQL getTrack response -> {artist, title}, or null. */
+function trackFromGraphQL(r) {
+  const t = r && r.data && r.data.trackUnion;
+  if (!t || !t.name) return null;
+  const first = (x) => x && x.items && x.items[0] && x.items[0].profile && x.items[0].profile.name;
+  const artist = first(t.firstArtist) || first(t.artists) || first(t.otherArtists);
+  return artist ? { artist, title: t.name } : null;
 }
 
 // ----- MusicBrainz recording ID (MBID) matching & ISRC resolution (pure) -----
@@ -726,6 +778,10 @@ if (typeof module !== 'undefined') {
     playlistEntry,
     planPlaylistRefresh,
     findInPlaylists,
+    playlistEntryFor,
+    parsePlaylistPage,
+    rootlistPlaylists,
+    trackFromGraphQL,
     skipMarkerPlan,
     readSettings,
     syncMode,
@@ -1653,7 +1709,7 @@ if (typeof window !== 'undefined') {
 
   // ----- In playlists…: which of my playlists (owned + followed) contain a track. Read-only. -----
   // Track lists are cached in the 'meta' store under 'pl:<playlist uri>' -> {uri, name, owned, snapshot, entries}.
-  // Each lookup lists the playlists with their snapshot ids and re-reads only the ones that changed.
+  // Each lookup lists the playlists and re-reads only the ones that changed (snapshot ids) or, without snapshot ids, went stale.
   const PL_PREFIX = 'pl:';
   const plCache = new Map();
   let plLoaded = false, plListing = null, plRefresh = null;
@@ -1665,16 +1721,31 @@ if (typeof window !== 'undefined') {
     keys.forEach((k, i) => plCache.set(String(k).slice(PL_PREFIX.length), vals[i]));
     plLoaded = true;
   }
-  async function listPlaylists() { // reused for 2 minutes so repeated lookups stay quick
-    if (plListing && Date.now() - plListing.at < 120000) return plListing.list;
+  // Web API first (gives snapshot ids). Spotify answers the client's token with 429 on every call (spicetify/cli#3670),
+  // so in practice the client's own playlist list is used: it has only track counts, so a playlist is re-read when its
+  // count changes or its copy is older than PL_MAX_AGE_SEC. An empty library is an error.
+  const PL_MAX_AGE_SEC = 24 * 3600;
+  async function listPlaylistsWeb() {
     const me = await Spicetify.CosmosAsync.get('https://api.spotify.com/v1/me');
+    if (!me || !me.id) throw new Error('Spotify web API: ' + ((me && me.error && (me.error.message || me.error.status)) || 'no user in the response'));
     const list = [];
     for (let url = 'https://api.spotify.com/v1/me/playlists?limit=50'; url;) {
-      const r = await Spicetify.CosmosAsync.get(url);
-      for (const p of (r && r.items) || []) if (p && p.uri) list.push({ uri: p.uri, name: p.name || 'Playlist', owned: !!(p.owner && me && p.owner.id === me.id), snapshot: p.snapshot_id || '' });
-      url = r && r.next;
+      const page = parsePlaylistPage(await Spicetify.CosmosAsync.get(url), me.id);
+      list.push(...page.list); url = page.next;
     }
-    plListing = { at: Date.now(), list };
+    return list;
+  }
+  async function listPlaylists() { // reused for 2 minutes so repeated lookups stay quick
+    if (plListing && Date.now() - plListing.at < 120000) return plListing.list;
+    let list, source = 'web';
+    try { list = await listPlaylistsWeb(); }
+    catch (e) {
+      log('web playlist listing failed; using the client rootlist', e);
+      const r = await Spicetify.Platform.RootlistAPI.getContents();
+      list = rootlistPlaylists(r && r.items, Spicetify.Platform.username); source = 'rootlist';
+    }
+    if (!list.length) throw new Error('found no playlists in your library');
+    plListing = { at: Date.now(), list, source };
     return list;
   }
   /** Brings plCache up to date. Returns {total, read, failed: [{uri, name, error}]}. */
@@ -1692,7 +1763,7 @@ if (typeof window !== 'undefined') {
         return { total: plCache.size, read: 0, failed: [], stale: (e && e.message) || String(e) };
       }
       const byUri = new Map(list.map((p) => [p.uri, p]));
-      const plan = planPlaylistRefresh(list, plCache, { force });
+      const plan = planPlaylistRefresh(list, plCache, { force, now: Date.now() / 1000, maxAgeSec: PL_MAX_AGE_SEC });
       const failed = [];
       let next = 0, read = 0;
       const worker = async () => {
@@ -1700,7 +1771,7 @@ if (typeof window !== 'undefined') {
           const p = byUri.get(plan.fetch[next++]);
           try {
             const c = await Spicetify.Platform.PlaylistAPI.getContents(p.uri, { limit: 1e7 });
-            const rec = { uri: p.uri, name: p.name, owned: p.owned, snapshot: p.snapshot, entries: ((c && c.items) || []).map(playlistEntry).filter(Boolean) };
+            const rec = { uri: p.uri, name: p.name, owned: p.owned, snapshot: p.snapshot, readAt: Math.floor(Date.now() / 1000), entries: ((c && c.items) || []).map(playlistEntry).filter(Boolean) };
             const tx = db.transaction('meta', 'readwrite'); tx.objectStore('meta').put(rec, PL_PREFIX + p.uri); await done(tx);
             plCache.set(p.uri, rec);
           } catch (e) { failed.push({ uri: p.uri, name: p.name, error: (e && e.message) || String(e) }); }
@@ -1718,6 +1789,20 @@ if (typeof window !== 'undefined') {
     })().finally(() => { plRefresh = null; });
     return plRefresh;
   }
+  /** Artist and title for a track URI: now playing, the web API (resolveMeta), then GraphQL getTrack. null if none answer. */
+  async function trackMeta(uri) {
+    const item = Spicetify.Player && Spicetify.Player.data && Spicetify.Player.data.item;
+    if (item && item.uri === uri && item.name && item.artists && item.artists[0] && item.artists[0].name) return { artist: item.artists[0].name, title: item.name };
+    await resolveMeta([uri]);
+    const m = metaCache.get(uri);
+    if (m && m.artist && m.title) return { artist: m.artist, title: m.title };
+    const G = Spicetify.GraphQL;
+    if (G && G.Request && G.Definitions && G.Definitions.getTrack) {
+      try { const t = trackFromGraphQL(await G.Request(G.Definitions.getTrack, { uri })); if (t) return t; }
+      catch (e) { log('GraphQL getTrack failed', e); }
+    }
+    return null;
+  }
   function openInPlaylists(uri, force = false) {
     const el = document.createElement('div');
     el.style.cssText = 'display:flex;flex-direction:column;gap:12px;color:var(--spice-text);font-size:14px;min-width:360px';
@@ -1726,23 +1811,22 @@ if (typeof window !== 'undefined') {
     let target = { uri, artist: '', title: '' };
     Spicetify.PopupModal.display({ title: 'In playlists', content: el });
     (async () => {
-      await resolveMeta([uri]);
-      const m = metaCache.get(uri);
+      const m = await trackMeta(uri);
       if (m) target = { uri, artist: m.artist, title: m.title };
-      const label = m ? `${m.artist} – ${m.title}` : uri;
       const r = await refreshPlaylists({ force, onStatus: (s) => { status.textContent = s; } });
       const hits = findInPlaylists([...plCache.values()], target);
+      const label = hits.label || uri;
       const owned = [...plCache.values()].filter((p) => p.owned).length;
       const row = (h, extra) => `<li><a href="#" data-uri="${escapeHtml(h.uri)}" style="color:var(--spice-text)">${escapeHtml(h.name)}</a>` +
         ` <span style="color:var(--spice-subtext);font-size:12px">${h.owned ? 'yours' : 'followed'}${h.count > 1 ? ` · ${h.count}×` : ''}${extra || ''}</span></li>`;
       const list = (hs, withTitles) => `<ul style="margin:4px 0 0;padding-left:18px;display:flex;flex-direction:column;gap:3px">${hs.map((h) => row(h, withTitles ? ' · ' + escapeHtml(h.titles.join(', ')) : '')).join('')}</ul>`;
       let html = `<div style="font-weight:600">${escapeHtml(label)}</div>`;
       html += `<div><div style="font-weight:600">This recording: ${hits.recording.length ? `${hits.recording.length} playlist${hits.recording.length > 1 ? 's' : ''}` : 'none'}</div>${hits.recording.length ? list(hits.recording, false) : ''}</div>`;
-      if (m) html += `<div><div style="font-weight:600">Other versions of the song: ${hits.other.length ? `${hits.other.length} playlist${hits.other.length > 1 ? 's' : ''}` : 'none'}</div>${hits.other.length ? list(hits.other, true) : ''}</div>`;
+      if (hits.matchedSong) html += `<div><div style="font-weight:600">Other versions of the song: ${hits.other.length ? `${hits.other.length} playlist${hits.other.length > 1 ? 's' : ''}` : 'none'}</div>${hits.other.length ? list(hits.other, true) : ''}</div>`;
       else html += '<div style="color:var(--spice-notification,#e8a317)">Could not read the track\'s artist and title, so only this exact recording was checked.</div>';
       if (r.stale) html += `<div style="color:var(--spice-notification,#e8a317)">Could not check your playlists for changes (${escapeHtml(r.stale)}), so these results come from the cached lists and may be out of date.</div>`;
       if (r.failed.length) html += `<div style="color:var(--spice-notification,#e8a317)">Could not read ${r.failed.length} playlist${r.failed.length > 1 ? 's' : ''}, so ${r.failed.length > 1 ? 'they were' : 'it was'} not checked: ${escapeHtml(r.failed.map((f) => f.name).join(', '))}</div>`;
-      html += `<div style="color:var(--spice-subtext);font-size:12px">Checked ${plCache.size} playlists (${owned} yours, ${plCache.size - owned} followed). Re-read ${r.read} that changed since the last lookup. <a href="#" id="pm-pl-force" style="color:var(--spice-subtext)">Re-read all</a></div>`;
+      html += `<div style="color:var(--spice-subtext);font-size:12px">Checked ${plCache.size} playlists (${owned} yours, ${plCache.size - owned} followed). Re-read ${r.read} just now${plListing && plListing.source === 'rootlist' ? '; the rest had the same track count as when last read (each is re-read at least daily)' : '; the rest were unchanged'}. <a href="#" id="pm-pl-force" style="color:var(--spice-subtext)">Re-read all</a></div>`;
       status.textContent = '';
       body.innerHTML = html;
       body.querySelectorAll('a[data-uri]').forEach((a) => {
@@ -1757,7 +1841,9 @@ if (typeof window !== 'undefined') {
   }
   if (Spicetify.ContextMenu && Spicetify.ContextMenu.Item && Spicetify.PopupModal) {
     new Spicetify.ContextMenu.Item('In playlists…', (uris) => openInPlaylists(uris[0]), (uris) => !!uris && uris.length === 1 && typeof uris[0] === 'string' && uris[0].startsWith('spotify:track:'), undefined, false).register();
-    setTimeout(() => refreshPlaylists().then((r) => log('playlist cache ready;', r.total, 'playlists,', r.read, 'read,', r.failed.length, 'failed')).catch((e) => log('playlist cache warm-up failed', e)), 2 * 60 * 1000);
+    const warm = () => refreshPlaylists().then((r) => log('playlist cache ready;', r.total, 'playlists,', r.read, 'read,', r.failed.length, 'failed')).catch((e) => log('playlist cache warm-up failed', e));
+    setTimeout(warm, 2 * 60 * 1000);
+    setInterval(warm, 6 * 3600 * 1000); // keeps the daily re-reads off the lookup path
   } else log('ContextMenu/PopupModal unavailable; "In playlists" not registered');
 
   sync();

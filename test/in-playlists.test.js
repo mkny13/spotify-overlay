@@ -46,9 +46,60 @@ test('findInPlaylists: loose key catches spelling variants; artist must match', 
   assert.deepEqual(r.other.map((h) => h.name), ['Variants']);
 });
 
-test('findInPlaylists: without artist/title only the exact URI matches', () => {
+test('findInPlaylists: without artist/title, a URI found in a playlist still matches the same title elsewhere', () => {
   const lists = [pl('a', 'A', true, [item('a1', 'Band A', 'Song One')]), pl('b', 'B', true, [item('a9', 'Band A', 'Song One')])];
   const r = findInPlaylists(lists, { uri: 'spotify:track:a1', artist: '', title: '' });
-  assert.deepEqual(r.recording.map((h) => h.name), ['A']);
+  assert.deepEqual(r.recording.map((h) => h.name), ['A', 'B']);
   assert.deepEqual(r.other, []);
+});
+
+const { playlistEntryFor, parsePlaylistPage, rootlistPlaylists, trackFromGraphQL } = require('../played-markers.js');
+
+test('planPlaylistRefresh: without a snapshot, reuse copies read within maxAgeSec', () => {
+  const cached = new Map([['p1', { snapshot: '', readAt: 1000 }], ['p2', { snapshot: '', readAt: 100 }]]);
+  const listed = [{ uri: 'p1', snapshot: '' }, { uri: 'p2', snapshot: '' }];
+  assert.deepEqual(planPlaylistRefresh(listed, cached, { now: 1500, maxAgeSec: 600 }), { fetch: ['p2'], reuse: ['p1'], gone: [] });
+  assert.deepEqual(planPlaylistRefresh(listed, cached).fetch, ['p1', 'p2']);
+});
+
+test('findInPlaylists: without artist/title, borrows keys from a cached entry with the same URI', () => {
+  const lists = [pl('a', 'A', true, [item('a1', 'Band A', 'Song One')]), pl('b', 'B', false, [item('a9', 'Band A', 'Song One - Remastered')])];
+  const r = findInPlaylists(lists, { uri: 'spotify:track:a1', artist: '', title: '' });
+  assert.equal(r.label, 'Band A – Song One');
+  assert.equal(r.matchedSong, true);
+  assert.deepEqual(r.recording.map((h) => h.name), ['A']);
+  assert.deepEqual(r.other.map((h) => h.name), ['B']);
+  assert.equal(playlistEntryFor(lists, 'spotify:track:none'), null);
+  const none = findInPlaylists(lists, { uri: 'spotify:track:none', artist: '', title: '' });
+  assert.equal(none.label, null); assert.equal(none.matchedSong, false);
+});
+
+test('parsePlaylistPage: an error body throws instead of reading as an empty library', () => {
+  assert.throws(() => parsePlaylistPage({ error: { status: 429, message: 'API rate limit exceeded' } }, 'me'), /rate limit/);
+  assert.throws(() => parsePlaylistPage(undefined, 'me'), /no playlist list/);
+  const r = parsePlaylistPage({ items: [{ uri: 'spotify:playlist:x', name: 'X', owner: { id: 'me' }, snapshot_id: 's' }, { uri: 'spotify:playlist:y', owner: { id: 'other' } }, null], next: null }, 'me');
+  assert.deepEqual(r, { list: [{ uri: 'spotify:playlist:x', name: 'X', owned: true, snapshot: 's' }, { uri: 'spotify:playlist:y', name: 'Playlist', owned: false, snapshot: '' }], next: null });
+});
+
+test('rootlistPlaylists: flattens folders, dedupes, ownership from isOwnedBySelf or owner.username', () => {
+  const items = [
+    { type: 'playlist', uri: 'spotify:playlist:1', name: 'Mine', isOwnedBySelf: true },
+    { type: 'folder', items: [{ type: 'playlist', uri: 'spotify:playlist:2', name: 'Theirs', isOwnedBySelf: false }, { type: 'folder', items: [{ type: 'playlist', uri: 'spotify:playlist:3', name: 'Old', owner: { username: 'me' } }] }] },
+    { type: 'playlist', uri: 'spotify:playlist:1', name: 'Mine again' },
+  ];
+  items[0].totalLength = 12;
+  assert.deepEqual(rootlistPlaylists(items, 'me').map((p) => [p.uri.slice(-1), p.owned, p.snapshot, p.weak]), [['1', true, 'n:12', true], ['2', false, '', true], ['3', true, '', true]]);
+  assert.deepEqual(rootlistPlaylists(undefined, 'me'), []);
+});
+
+test('trackFromGraphQL: reads name and first artist; null when missing', () => {
+  assert.deepEqual(trackFromGraphQL({ data: { trackUnion: { name: 'Song One', firstArtist: { items: [{ profile: { name: 'Band A' } }] } } } }), { artist: 'Band A', title: 'Song One' });
+  assert.equal(trackFromGraphQL({ data: { trackUnion: { name: 'Song One' } } }), null);
+  assert.equal(trackFromGraphQL({ errors: [{}] }), null);
+});
+
+test('planPlaylistRefresh: weak snapshots need a matching count and a young copy', () => {
+  const cached = new Map([['same', { snapshot: 'n:5', readAt: 1000 }], ['old', { snapshot: 'n:5', readAt: 100 }], ['grew', { snapshot: 'n:5', readAt: 1000 }]]);
+  const listed = [{ uri: 'same', snapshot: 'n:5', weak: true }, { uri: 'old', snapshot: 'n:5', weak: true }, { uri: 'grew', snapshot: 'n:6', weak: true }];
+  assert.deepEqual(planPlaylistRefresh(listed, cached, { now: 1500, maxAgeSec: 600 }), { fetch: ['old', 'grew'], reuse: ['same'], gone: [] });
 });
