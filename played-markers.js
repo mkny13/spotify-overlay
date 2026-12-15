@@ -773,8 +773,55 @@ function parseIsrcResponse(status, body) {
   return { ok: false, mbid: null, retryable: false };
 }
 
+// ----- Spotify web API fallbacks (pure parsers). The web API can answer with an error body instead of data. -----
+
+/** /v1/tracks?ids= response for batch (uris, same order) -> Map uri -> {artist, title, isrc}. Throws on an error body. */
+function parseTracksResponse(r, batch) {
+  if (!r || !Array.isArray(r.tracks)) throw new Error('Spotify web API: ' + ((r && r.error && (r.error.message || r.error.status)) || 'no tracks in the response'));
+  const out = new Map();
+  r.tracks.forEach((t, j) => {
+    if (t && t.name && batch[j]) out.set(batch[j], { artist: (t.artists && t.artists[0] && t.artists[0].name) || '', title: t.name, isrc: (t.external_ids && t.external_ids.isrc) || null });
+  });
+  return out;
+}
+
+/** Spotify base62 id (22 chars) -> 32-char hex gid, as the client's metadata endpoint wants. null if not base62. */
+function base62ToHex(id) {
+  const A = '0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ';
+  if (typeof id !== 'string' || !/^[0-9A-Za-z]{22}$/.test(id)) return null;
+  let n = 0n;
+  for (const c of id) n = n * 62n + BigInt(A.indexOf(c));
+  const hex = n.toString(16);
+  return hex.length > 32 ? null : hex.padStart(32, '0');
+}
+
+/** Client metadata endpoint (spclient metadata/4/track) response -> {artist, title, isrc}, or null. */
+function trackFromSpclient(r) {
+  if (!r || !r.name) return null;
+  const artist = r.artist && r.artist[0] && r.artist[0].name;
+  const ext = (r.external_id || []).find((x) => x && String(x.type).toLowerCase() === 'isrc');
+  return artist ? { artist, title: r.name, isrc: (ext && ext.id) || null } : null;
+}
+
+/** GraphQL queryAlbumTracks response -> {tracks: [{uri, artist, title}], total}. Throws on GraphQL errors. */
+function albumTracksFromGraphQL(r) {
+  if (r && r.errors && r.errors.length) throw new Error('GraphQL: ' + (r.errors[0].message || 'error'));
+  const a = r && r.data && r.data.albumUnion;
+  const list = a && (a.tracksV2 || a.tracks);
+  if (!list || !Array.isArray(list.items)) throw new Error('GraphQL: no album tracks in the response');
+  const tracks = list.items.map((i) => i && i.track).filter((t) => t && t.uri).map((t) => ({
+    uri: t.uri, title: t.name || '',
+    artist: (t.artists && t.artists.items && t.artists.items[0] && t.artists.items[0].profile && t.artists.items[0].profile.name) || '',
+  }));
+  return { tracks, total: typeof list.totalCount === 'number' ? list.totalCount : tracks.length };
+}
+
 if (typeof module !== 'undefined') {
   module.exports = {
+    parseTracksResponse,
+    base62ToHex,
+    trackFromSpclient,
+    albumTracksFromGraphQL,
     playlistEntry,
     planPlaylistRefresh,
     findInPlaylists,
@@ -1163,19 +1210,36 @@ if (typeof window !== 'undefined') {
   document.head.appendChild(style);
 
   const metaCache = new Map(); // uri -> {artist,title,isrc}
+  // The web API can refuse with an error body (seen on Spotify 1.3.14). After a refusal it is skipped for 10 minutes
+  // and the client's own endpoints answer instead: spclient metadata (has the ISRC), then GraphQL getTrack (no ISRC).
+  let webApiDownUntil = 0;
+  const webApiUp = () => Date.now() >= webApiDownUntil;
+  function webApiFailed(e) { webApiDownUntil = Date.now() + 10 * 60 * 1000; log('web API refused; using client endpoints for 10 minutes', e); }
+  async function clientTrackMeta(uri) {
+    const hex = base62ToHex(uri.split(':').pop());
+    if (hex) {
+      try { const t = trackFromSpclient(await Spicetify.CosmosAsync.get(`https://spclient.wg.spotify.com/metadata/4/track/${hex}?market=from_token`)); if (t) return t; }
+      catch (e) { log('client track metadata failed', e); }
+    }
+    const G = Spicetify.GraphQL;
+    if (G && G.Request && G.Definitions && G.Definitions.getTrack) {
+      try { const t = trackFromGraphQL(await G.Request(G.Definitions.getTrack, { uri })); if (t) return { ...t, isrc: null }; }
+      catch (e) { log('GraphQL getTrack failed', e); }
+    }
+    return null;
+  }
   async function resolveMeta(uris) { // fallback when the row doesn't show artist/title, or to read external_ids.isrc
     const need = uris.filter((u) => !metaCache.has(u) && trackIdsFromUris([u]).length);
     for (let i = 0; i < need.length; i += 50) {
       const batch = need.slice(i, i + 50);
-      try {
-        const r = await Spicetify.CosmosAsync.get('https://api.spotify.com/v1/tracks?ids=' + trackIdsFromUris(batch).join(','));
-        (r.tracks || []).forEach((t, j) => t && metaCache.set(batch[j], {
-          artist: (t.artists && t.artists[0] && t.artists[0].name) || '',
-          title: t.name,
-          isrc: (t.external_ids && t.external_ids.isrc) || null,
-        }));
-        capMap(metaCache, 5000);
-      } catch (e) { log('track metadata fallback failed', e); }
+      let got = null;
+      if (webApiUp()) {
+        try { got = parseTracksResponse(await Spicetify.CosmosAsync.get('https://api.spotify.com/v1/tracks?ids=' + trackIdsFromUris(batch).join(',')), batch); }
+        catch (e) { webApiFailed(e); }
+      }
+      if (got) got.forEach((v, u) => metaCache.set(u, v));
+      else for (const u of batch) { const t = await clientTrackMeta(u); if (t) metaCache.set(u, t); }
+      capMap(metaCache, 5000);
     }
   }
 
@@ -1669,12 +1733,26 @@ if (typeof window !== 'undefined') {
       return ((c && c.items) || []).map(toCopyTrack);
     }
     const id = uri.split(':').pop();
+    if (webApiUp()) {
+      try {
+        const tracks = [];
+        let url = `https://api.spotify.com/v1/albums/${encodeURIComponent(id)}/tracks?limit=50`;
+        while (url) {
+          const r = await Spicetify.CosmosAsync.get(url);
+          if (!r || !Array.isArray(r.items)) throw new Error('Spotify web API: ' + ((r && r.error && (r.error.message || r.error.status)) || 'no album tracks in the response'));
+          r.items.forEach((i) => tracks.push(toCopyTrack(i)));
+          url = r.next;
+        }
+        return tracks;
+      } catch (e) { webApiFailed(e); }
+    }
+    const G = Spicetify.GraphQL;
+    if (!(G && G.Request && G.Definitions && G.Definitions.queryAlbumTracks)) throw new Error('album tracks unavailable (web API refused, GraphQL missing)');
     const tracks = [];
-    let url = `https://api.spotify.com/v1/albums/${encodeURIComponent(id)}/tracks?limit=50`;
-    while (url) {
-      const r = await Spicetify.CosmosAsync.get(url);
-      ((r && r.items) || []).forEach((i) => tracks.push(toCopyTrack(i)));
-      url = r && r.next;
+    for (let offset = 0; ; offset += 100) {
+      const page = albumTracksFromGraphQL(await G.Request(G.Definitions.queryAlbumTracks, { uri, offset, limit: 100 }));
+      tracks.push(...page.tracks);
+      if (!page.tracks.length || tracks.length >= page.total) break;
     }
     return tracks;
   }
