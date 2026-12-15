@@ -87,7 +87,8 @@ test('rootlistPlaylists: flattens folders, dedupes, ownership from isOwnedBySelf
     { type: 'folder', items: [{ type: 'playlist', uri: 'spotify:playlist:2', name: 'Theirs', isOwnedBySelf: false }, { type: 'folder', items: [{ type: 'playlist', uri: 'spotify:playlist:3', name: 'Old', owner: { username: 'me' } }] }] },
     { type: 'playlist', uri: 'spotify:playlist:1', name: 'Mine again' },
   ];
-  assert.deepEqual(rootlistPlaylists(items, 'me').map((p) => [p.uri.slice(-1), p.owned, p.snapshot]), [['1', true, ''], ['2', false, ''], ['3', true, '']]);
+  items[0].totalLength = 12;
+  assert.deepEqual(rootlistPlaylists(items, 'me').map((p) => [p.uri.slice(-1), p.owned, p.snapshot, p.weak]), [['1', true, 'n:12', true], ['2', false, '', true], ['3', true, '', true]]);
   assert.deepEqual(rootlistPlaylists(undefined, 'me'), []);
 });
 
@@ -95,4 +96,10 @@ test('trackFromGraphQL: reads name and first artist; null when missing', () => {
   assert.deepEqual(trackFromGraphQL({ data: { trackUnion: { name: 'Song One', firstArtist: { items: [{ profile: { name: 'Band A' } }] } } } }), { artist: 'Band A', title: 'Song One' });
   assert.equal(trackFromGraphQL({ data: { trackUnion: { name: 'Song One' } } }), null);
   assert.equal(trackFromGraphQL({ errors: [{}] }), null);
+});
+
+test('planPlaylistRefresh: weak snapshots need a matching count and a young copy', () => {
+  const cached = new Map([['same', { snapshot: 'n:5', readAt: 1000 }], ['old', { snapshot: 'n:5', readAt: 100 }], ['grew', { snapshot: 'n:5', readAt: 1000 }]]);
+  const listed = [{ uri: 'same', snapshot: 'n:5', weak: true }, { uri: 'old', snapshot: 'n:5', weak: true }, { uri: 'grew', snapshot: 'n:6', weak: true }];
+  assert.deepEqual(planPlaylistRefresh(listed, cached, { now: 1500, maxAgeSec: 600 }), { fetch: ['old', 'grew'], reuse: ['same'], gone: [] });
 });

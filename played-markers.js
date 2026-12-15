@@ -594,7 +594,8 @@ function playlistEntry(item) {
 
 /**
  * Which playlists to (re)read. listed: [{uri, snapshot}], cached: Map uri -> {snapshot, readAt}. A playlist is reused when
- * both sides have the same non-empty snapshot, or, without a snapshot, when its copy was read within maxAgeSec of now (s).
+ * both sides have the same non-empty snapshot (a weak one, p.weak, also needs the copy read within maxAgeSec of now, in s),
+ * or, without a snapshot, when its copy was read within maxAgeSec.
  * force re-reads everything. gone = cached playlists no longer listed.
  */
 function planPlaylistRefresh(listed, cached, { force = false, now = 0, maxAgeSec = 0 } = {}) {
@@ -602,8 +603,10 @@ function planPlaylistRefresh(listed, cached, { force = false, now = 0, maxAgeSec
   for (const p of listed) {
     seen.add(p.uri);
     const c = cached.get(p.uri);
-    // No snapshot to compare (the client's own playlist list has none): reuse a copy read within maxAgeSec.
-    const fresh = c && (p.snapshot ? c.snapshot === p.snapshot : maxAgeSec > 0 && c.readAt >= now - maxAgeSec);
+    // A weak snapshot (the client's own list has only the track count) also needs a copy read within maxAgeSec,
+    // so an edit that keeps the count is picked up at most maxAgeSec later. No snapshot: age alone decides.
+    const young = maxAgeSec > 0 && c && c.readAt >= now - maxAgeSec;
+    const fresh = c && (p.snapshot ? c.snapshot === p.snapshot && (!p.weak || young) : young);
     (!force && fresh ? reuse : fetch).push(p.uri);
   }
   return { fetch, reuse, gone: [...cached.keys()].filter((u) => !seen.has(u)) };
@@ -656,7 +659,7 @@ function parsePlaylistPage(r, meId) {
   return { list, next: r.next || null };
 }
 
-/** RootlistAPI.getContents() items (playlists and nested folders) -> [{uri, name, owned, snapshot: ''}]. */
+/** RootlistAPI.getContents() items (playlists and nested folders) -> [{uri, name, owned, snapshot: 'n:<track count>', weak: true}]. */
 function rootlistPlaylists(items, username) {
   const out = [], seen = new Set();
   const walk = (xs) => {
@@ -666,7 +669,7 @@ function rootlistPlaylists(items, username) {
       else if (i.type === 'playlist' && i.uri && !seen.has(i.uri)) {
         seen.add(i.uri);
         const owned = typeof i.isOwnedBySelf === 'boolean' ? i.isOwnedBySelf : !!(username && i.owner && i.owner.username === username);
-        out.push({ uri: i.uri, name: i.name || 'Playlist', owned, snapshot: '' });
+        out.push({ uri: i.uri, name: i.name || 'Playlist', owned, snapshot: typeof i.totalLength === 'number' ? 'n:' + i.totalLength : '', weak: true });
       }
     }
   };
@@ -1718,9 +1721,10 @@ if (typeof window !== 'undefined') {
     keys.forEach((k, i) => plCache.set(String(k).slice(PL_PREFIX.length), vals[i]));
     plLoaded = true;
   }
-  // Web API first (gives snapshot ids, so unchanged playlists are skipped); if Spotify refuses it, the client's own
-  // playlist list (no snapshot ids: copies read within PL_MAX_AGE_SEC are reused). An empty library is an error.
-  const PL_MAX_AGE_SEC = 10 * 60;
+  // Web API first (gives snapshot ids). Spotify answers the client's token with 429 on every call (spicetify/cli#3670),
+  // so in practice the client's own playlist list is used: it has only track counts, so a playlist is re-read when its
+  // count changes or its copy is older than PL_MAX_AGE_SEC. An empty library is an error.
+  const PL_MAX_AGE_SEC = 24 * 3600;
   async function listPlaylistsWeb() {
     const me = await Spicetify.CosmosAsync.get('https://api.spotify.com/v1/me');
     if (!me || !me.id) throw new Error('Spotify web API: ' + ((me && me.error && (me.error.message || me.error.status)) || 'no user in the response'));
@@ -1822,7 +1826,7 @@ if (typeof window !== 'undefined') {
       else html += '<div style="color:var(--spice-notification,#e8a317)">Could not read the track\'s artist and title, so only this exact recording was checked.</div>';
       if (r.stale) html += `<div style="color:var(--spice-notification,#e8a317)">Could not check your playlists for changes (${escapeHtml(r.stale)}), so these results come from the cached lists and may be out of date.</div>`;
       if (r.failed.length) html += `<div style="color:var(--spice-notification,#e8a317)">Could not read ${r.failed.length} playlist${r.failed.length > 1 ? 's' : ''}, so ${r.failed.length > 1 ? 'they were' : 'it was'} not checked: ${escapeHtml(r.failed.map((f) => f.name).join(', '))}</div>`;
-      html += `<div style="color:var(--spice-subtext);font-size:12px">Checked ${plCache.size} playlists (${owned} yours, ${plCache.size - owned} followed). Re-read ${r.read} just now${plListing && plListing.source === 'rootlist' ? '; the rest were read in the last 10 minutes' : '; the rest were unchanged'}. <a href="#" id="pm-pl-force" style="color:var(--spice-subtext)">Re-read all</a></div>`;
+      html += `<div style="color:var(--spice-subtext);font-size:12px">Checked ${plCache.size} playlists (${owned} yours, ${plCache.size - owned} followed). Re-read ${r.read} just now${plListing && plListing.source === 'rootlist' ? '; the rest had the same track count as when last read (each is re-read at least daily)' : '; the rest were unchanged'}. <a href="#" id="pm-pl-force" style="color:var(--spice-subtext)">Re-read all</a></div>`;
       status.textContent = '';
       body.innerHTML = html;
       body.querySelectorAll('a[data-uri]').forEach((a) => {
@@ -1837,7 +1841,9 @@ if (typeof window !== 'undefined') {
   }
   if (Spicetify.ContextMenu && Spicetify.ContextMenu.Item && Spicetify.PopupModal) {
     new Spicetify.ContextMenu.Item('In playlists…', (uris) => openInPlaylists(uris[0]), (uris) => !!uris && uris.length === 1 && typeof uris[0] === 'string' && uris[0].startsWith('spotify:track:'), undefined, false).register();
-    setTimeout(() => refreshPlaylists().then((r) => log('playlist cache ready;', r.total, 'playlists,', r.read, 'read,', r.failed.length, 'failed')).catch((e) => log('playlist cache warm-up failed', e)), 2 * 60 * 1000);
+    const warm = () => refreshPlaylists().then((r) => log('playlist cache ready;', r.total, 'playlists,', r.read, 'read,', r.failed.length, 'failed')).catch((e) => log('playlist cache warm-up failed', e));
+    setTimeout(warm, 2 * 60 * 1000);
+    setInterval(warm, 6 * 3600 * 1000); // keeps the daily re-reads off the lookup path
   } else log('ContextMenu/PopupModal unavailable; "In playlists" not registered');
 
   sync();
