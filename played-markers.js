@@ -588,17 +588,23 @@ function syncMode(meta) {
 function playlistEntry(item) {
   const title = item && item.name;
   if (!title) return null;
-  const artist = item.artists && item.artists[0] ? item.artists[0].name || '' : '';
-  return [item.uri || '', artist ? `${artist} – ${title}` : title, exactKey(artist, title), normKey(artist, title), looseKey(artist, title)];
+  const names = ((item.artists || []).map((a) => a && a.name).filter(Boolean));
+  const artist = names[0] || '';
+  const e = [item.uri || '', names.length ? `${names.join(', ')} – ${title}` : title, exactKey(artist, title), normKey(artist, title), looseKey(artist, title)];
+  if (names.length > 1) e.push(names.slice(1).flatMap((a) => [normKey(a, title), looseKey(a, title)])); // e[5]: other credited artists
+  return e;
 }
+
+/** Cached playlist record format; a copy in an older format is re-read. v2 added e[5] (other credited artists). */
+const PL_FORMAT = 2;
 
 /**
  * Which playlists to (re)read. listed: [{uri, snapshot}], cached: Map uri -> {snapshot, readAt}. A playlist is reused when
  * both sides have the same non-empty snapshot (a weak one, p.weak, also needs the copy read within maxAgeSec of now, in s),
  * or, without a snapshot, when its copy was read within maxAgeSec.
- * force re-reads everything. gone = cached playlists no longer listed.
+ * A copy whose format (c.v) differs from format is re-read. force re-reads everything. gone = cached playlists no longer listed.
  */
-function planPlaylistRefresh(listed, cached, { force = false, now = 0, maxAgeSec = 0 } = {}) {
+function planPlaylistRefresh(listed, cached, { force = false, now = 0, maxAgeSec = 0, format = 0 } = {}) {
   const fetch = [], reuse = [], seen = new Set();
   for (const p of listed) {
     seen.add(p.uri);
@@ -606,27 +612,27 @@ function planPlaylistRefresh(listed, cached, { force = false, now = 0, maxAgeSec
     // A weak snapshot (the client's own list has only the track count) also needs a copy read within maxAgeSec,
     // so an edit that keeps the count is picked up at most maxAgeSec later. No snapshot: age alone decides.
     const young = maxAgeSec > 0 && c && c.readAt >= now - maxAgeSec;
-    const fresh = c && (p.snapshot ? c.snapshot === p.snapshot && (!p.weak || young) : young);
+    const fresh = c && (c.v || 0) === format && (p.snapshot ? c.snapshot === p.snapshot && (!p.weak || young) : young);
     (!force && fresh ? reuse : fetch).push(p.uri);
   }
   return { fetch, reuse, gone: [...cached.keys()].filter((u) => !seen.has(u)) };
 }
 
 /**
- * playlists: [{uri, name, owned, entries: playlistEntry()[]}], target: {uri, artist, title}.
- * recording: playlists holding this track (same URI, or same artist and full title on another release).
- * other: playlists holding only other versions of the song (same normKey or looseKey: remasters, live cuts, edits),
- * with the matching titles. Each hit is {uri, name, owned, count, titles}; owned playlists first, then by name.
+ * playlists: [{uri, name, owned, entries: playlistEntry()[]}], target: {uri, artist, title, artists?: [all credited]}.
+ * recording: playlists holding this track (same URI, or same first artist and full title on another release).
+ * other: playlists holding only other versions of the song (same normKey or looseKey for any artist credited on both
+ * sides: remasters, live cuts, edits, a release that credits the artists in another order), with the matching titles. Each hit is {uri, name, owned, count, titles}; owned playlists first, then by name.
  */
 function findInPlaylists(playlists, target) {
   const has = target.artist && target.title;
   let kx = has ? exactKey(target.artist, target.title) : null;
-  let kn = has ? normKey(target.artist, target.title) : null;
-  let kl = has ? looseKey(target.artist, target.title) : null;
-  let label = has ? `${target.artist} – ${target.title}` : null;
+  const artists = has ? [target.artist, ...(target.artists || []).filter((a) => a && a !== target.artist)] : [];
+  const song = new Set(artists.flatMap((a) => [normKey(a, target.title), looseKey(a, target.title)]));
+  let label = has ? `${artists.join(', ')} – ${target.title}` : null;
   if (!has && target.uri) { // no artist/title: borrow the keys of a playlist entry with the same URI
     const e = playlistEntryFor(playlists, target.uri);
-    if (e) [, label, kx, kn, kl] = e;
+    if (e) { label = e[1]; kx = e[2]; [e[3], e[4], ...(e[5] || [])].forEach((k) => song.add(k)); }
   }
   const recording = [], other = [];
   for (const p of playlists) {
@@ -635,14 +641,14 @@ function findInPlaylists(playlists, target) {
     for (const e of p.entries || []) {
       if (!e) continue;
       if ((target.uri && e[0] === target.uri) || (kx && e[2] === kx)) rec++;
-      else if (kn && (e[3] === kn || e[4] === kl)) { oth++; titles.add(e[1]); }
+      else if (song.size && (song.has(e[3]) || song.has(e[4]) || (e[5] || []).some((k) => song.has(k)))) { oth++; titles.add(e[1]); }
     }
     const hit = { uri: p.uri, name: p.name, owned: !!p.owned };
     if (rec) recording.push({ ...hit, count: rec, titles: [] });
     else if (oth) other.push({ ...hit, count: oth, titles: [...titles] });
   }
   const order = (a, b) => (b.owned - a.owned) || String(a.name).localeCompare(String(b.name));
-  return { recording: recording.sort(order), other: other.sort(order), label, matchedSong: !!kn };
+  return { recording: recording.sort(order), other: other.sort(order), label, matchedSong: song.size > 0 };
 }
 
 /** First cached playlist entry with this track URI, or null. */
@@ -683,7 +689,9 @@ function trackFromGraphQL(r) {
   if (!t || !t.name) return null;
   const first = (x) => x && x.items && x.items[0] && x.items[0].profile && x.items[0].profile.name;
   const artist = first(t.firstArtist) || first(t.artists) || first(t.otherArtists);
-  return artist ? { artist, title: t.name } : null;
+  if (!artist) return null;
+  const all = [t.firstArtist, t.artists, t.otherArtists].flatMap((x) => (x && x.items) || []).map((a) => a && a.profile && a.profile.name).filter(Boolean);
+  return { artist, title: t.name, artists: [...new Set(all)] };
 }
 
 // ----- MusicBrainz recording ID (MBID) matching & ISRC resolution (pure) -----
@@ -1876,7 +1884,7 @@ if (typeof window !== 'undefined') {
         return { total: plCache.size, read: 0, failed: [], stale: (e && e.message) || String(e) };
       }
       const byUri = new Map(list.map((p) => [p.uri, p]));
-      const plan = planPlaylistRefresh(list, plCache, { force, now: Date.now() / 1000, maxAgeSec: PL_MAX_AGE_SEC });
+      const plan = planPlaylistRefresh(list, plCache, { force, now: Date.now() / 1000, maxAgeSec: PL_MAX_AGE_SEC, format: PL_FORMAT });
       const failed = [];
       let next = 0, read = 0;
       const worker = async () => {
@@ -1884,7 +1892,7 @@ if (typeof window !== 'undefined') {
           const p = byUri.get(plan.fetch[next++]);
           try {
             const c = await Spicetify.Platform.PlaylistAPI.getContents(p.uri, { limit: 1e7 });
-            const rec = { uri: p.uri, name: p.name, owned: p.owned, snapshot: p.snapshot, readAt: Math.floor(Date.now() / 1000), entries: ((c && c.items) || []).map(playlistEntry).filter(Boolean) };
+            const rec = { v: PL_FORMAT, uri: p.uri, name: p.name, owned: p.owned, snapshot: p.snapshot, readAt: Math.floor(Date.now() / 1000), entries: ((c && c.items) || []).map(playlistEntry).filter(Boolean) };
             const tx = db.transaction('meta', 'readwrite'); tx.objectStore('meta').put(rec, PL_PREFIX + p.uri); await done(tx);
             plCache.set(p.uri, rec);
           } catch (e) { failed.push({ uri: p.uri, name: p.name, error: (e && e.message) || String(e) }); }
@@ -1905,15 +1913,15 @@ if (typeof window !== 'undefined') {
   /** Artist and title for a track URI: now playing, the web API (resolveMeta), then GraphQL getTrack. null if none answer. */
   async function trackMeta(uri) {
     const item = Spicetify.Player && Spicetify.Player.data && Spicetify.Player.data.item;
-    if (item && item.uri === uri && item.name && item.artists && item.artists[0] && item.artists[0].name) return { artist: item.artists[0].name, title: item.name };
-    await resolveMeta([uri]);
-    const m = metaCache.get(uri);
-    if (m && m.artist && m.title) return { artist: m.artist, title: m.title };
-    const G = Spicetify.GraphQL;
+    if (item && item.uri === uri && item.name && item.artists && item.artists[0] && item.artists[0].name) return { artist: item.artists[0].name, title: item.name, artists: item.artists.map((a) => a.name).filter(Boolean) };
+    const G = Spicetify.GraphQL; // first, because it lists every credited artist
     if (G && G.Request && G.Definitions && G.Definitions.getTrack) {
       try { const t = trackFromGraphQL(await G.Request(G.Definitions.getTrack, { uri })); if (t) return t; }
       catch (e) { log('GraphQL getTrack failed', e); }
     }
+    await resolveMeta([uri]);
+    const m = metaCache.get(uri);
+    if (m && m.artist && m.title) return { artist: m.artist, title: m.title };
     return null;
   }
   function openInPlaylists(uri, force = false) {
@@ -1925,7 +1933,7 @@ if (typeof window !== 'undefined') {
     Spicetify.PopupModal.display({ title: 'In playlists', content: el });
     (async () => {
       const m = await trackMeta(uri);
-      if (m) target = { uri, artist: m.artist, title: m.title };
+      if (m) target = { uri, artist: m.artist, title: m.title, artists: m.artists || [] };
       const r = await refreshPlaylists({ force, onStatus: (s) => { status.textContent = s; } });
       const hits = findInPlaylists([...plCache.values()], target);
       const label = hits.label || uri;

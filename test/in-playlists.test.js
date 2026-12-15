@@ -93,7 +93,8 @@ test('rootlistPlaylists: flattens folders, dedupes, ownership from isOwnedBySelf
 });
 
 test('trackFromGraphQL: reads name and first artist; null when missing', () => {
-  assert.deepEqual(trackFromGraphQL({ data: { trackUnion: { name: 'Song One', firstArtist: { items: [{ profile: { name: 'Band A' } }] } } } }), { artist: 'Band A', title: 'Song One' });
+  assert.deepEqual(trackFromGraphQL({ data: { trackUnion: { name: 'Song One', firstArtist: { items: [{ profile: { name: 'Band A' } }] } } } }), { artist: 'Band A', title: 'Song One', artists: ['Band A'] });
+  assert.deepEqual(trackFromGraphQL({ data: { trackUnion: { name: 'Song One', firstArtist: { items: [{ profile: { name: 'Band A' } }] }, otherArtists: { items: [{ profile: { name: 'Singer B' } }] } } } }).artists, ['Band A', 'Singer B']);
   assert.equal(trackFromGraphQL({ data: { trackUnion: { name: 'Song One' } } }), null);
   assert.equal(trackFromGraphQL({ errors: [{}] }), null);
 });
@@ -102,4 +103,34 @@ test('planPlaylistRefresh: weak snapshots need a matching count and a young copy
   const cached = new Map([['same', { snapshot: 'n:5', readAt: 1000 }], ['old', { snapshot: 'n:5', readAt: 100 }], ['grew', { snapshot: 'n:5', readAt: 1000 }]]);
   const listed = [{ uri: 'same', snapshot: 'n:5', weak: true }, { uri: 'old', snapshot: 'n:5', weak: true }, { uri: 'grew', snapshot: 'n:6', weak: true }];
   assert.deepEqual(planPlaylistRefresh(listed, cached, { now: 1500, maxAgeSec: 600 }), { fetch: ['old', 'grew'], reuse: ['same'], gone: [] });
+});
+
+const multi = (id, artists, name) => ({ uri: `spotify:track:${id}`, name, artists: artists.map((a) => ({ name: a })) });
+
+test('playlistEntry: label lists every credited artist; e[5] holds keys for the others', () => {
+  const e = playlistEntry(multi('m1', ['Band A', 'Singer B'], 'Song One'));
+  assert.equal(e[1], 'Band A, Singer B – Song One');
+  assert.deepEqual(e[5], ['singer b|song one', '~singerb|songone']);
+  assert.equal(playlistEntry(item('s1', 'Band A', 'Song One')).length, 5);
+});
+
+test('findInPlaylists: same song credited in another artist order counts as another version', () => {
+  const lists = [
+    pl('solo', 'Solo release', false, [item('x1', 'Singer B', 'Song One')]),
+    pl('dup', 'Duet listed', true, [multi('x2', ['Singer B', 'Band A'], 'Song One (Remastered)')]),
+    pl('none', 'Unrelated', true, [item('x3', 'Band C', 'Song One')]),
+  ];
+  const r = findInPlaylists(lists, { uri: 'spotify:track:t', artist: 'Band A', title: 'Song One', artists: ['Band A', 'Singer B'] });
+  assert.deepEqual(r.recording, []);
+  assert.deepEqual(r.other.map((h) => h.name), ['Duet listed', 'Solo release']);
+  assert.equal(r.label, 'Band A, Singer B – Song One');
+  // Target credited to one artist; a playlist entry credits it second.
+  const r2 = findInPlaylists(lists, { uri: 'spotify:track:t', artist: 'Band A', title: 'Song One' });
+  assert.deepEqual(r2.other.map((h) => h.name), ['Duet listed']);
+});
+
+test('planPlaylistRefresh: a copy in an older format is re-read', () => {
+  const cached = new Map([['old', { snapshot: 's', readAt: 1000 }], ['cur', { v: 2, snapshot: 's', readAt: 1000 }]]);
+  const listed = [{ uri: 'old', snapshot: 's' }, { uri: 'cur', snapshot: 's' }];
+  assert.deepEqual(planPlaylistRefresh(listed, cached, { format: 2 }), { fetch: ['old'], reuse: ['cur'], gone: [] });
 });
