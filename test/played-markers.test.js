@@ -1,3 +1,4 @@
+process.env.TZ = 'UTC';
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const { normKey, looseKey, exactKey, parseTrack, mergeTracks, lookup, markerKind, formatTooltip, playerLabel, planJukeboxAdd, jukeboxToast, JUKEBOX_DEFAULT_ID, pagesToFetch, capMap, skipMarkerPlan, readSettings, syncMode, lbPage, sourceChange, LB_COUNT, isSourceStale, formatSyncStatus, normalizeSpotifyTrackUri, parseListenMbid, mergeMbids, resolveMbidForUri, needsIsrcResolution, mbNextSlot, parseIsrcResponse } = require('../played-markers.js');
@@ -37,6 +38,7 @@ test('normKey: fully parenthetical titles are kept', () => {
 test('looseKey bridges subtitle and apostrophe differences', () => {
   assert.equal(looseKey('Radiohead', "Everything In Its Right Place - Remix"), looseKey('Radiohead', 'Everything In Its Right Place'));
   assert.equal(looseKey('Nirvana', "Don't Look Back"), looseKey('Nirvana', 'Dont Look Back'));
+  assert.equal(looseKey('The Beatles', 'Hey Jude'), looseKey('Beatles', 'Hey Jude'));
 });
 
 const NOW = 1000;
@@ -45,6 +47,7 @@ const raw = (artist, name, uts) => ({ artist: { '#text': artist }, name, date: {
 test('parseTrack skips now-playing and undated', () => {
   assert.equal(parseTrack({ artist: { '#text': 'A' }, name: 'B', '@attr': { nowplaying: 'true' } }), null);
   assert.equal(parseTrack({ artist: { '#text': 'A' }, name: 'B' }), null);
+  assert.equal(parseTrack(raw('', 'B', 100)), null);
   assert.deepEqual(parseTrack(raw('A', 'B', 100)), { artist: 'A', title: 'B', ts: 100 });
 });
 test('mergeTracks counts, keeps latest, is order independent', () => {
@@ -69,10 +72,18 @@ test('markerKind and tooltip', () => {
   const now = Date.UTC(2026, 9, 10, 12) / 1000, last = Date.UTC(2026, 9, 3, 12) / 1000;
   const e = { last, count: 12 };
   assert.equal(markerKind(e, now, 30), 'recent');
+  assert.equal(markerKind({ last: now - 30 * 86400, count: 1 }, now, 30), 'recent');
   assert.equal(markerKind(e, now, 3), 'old');
   assert.equal(markerKind(null, now, 30), null);
   assert.equal(formatTooltip(e, now), 'Last played 3 Oct 2026 (7 days ago) · 12 plays');
   assert.match(formatTooltip({ last: now, count: 1 }, now), /\(today\) · 1 play$/);
+});
+
+test('formatTooltip formats dates in local time', (t) => {
+  t.after(() => { process.env.TZ = 'UTC'; });
+  process.env.TZ = 'Pacific/Kiritimati';
+  const noonUtc = Date.UTC(2026, 9, 10, 12) / 1000;
+  assert.equal(formatTooltip({ last: noonUtc, count: 1 }, noonUtc), 'Last played 11 Oct 2026 (today) · 1 play');
 });
 
 test('mergeTracks prunes timestamps older than the 365-day horizon but keeps the count', () => {
@@ -81,6 +92,12 @@ test('mergeTracks prunes timestamps older than the 365-day horizon but keeps the
   assert.deepEqual(idx.get(normKey('A', 'B')), { last: now - 10, count: 3, recent: [now - 20, now - 10] });
   mergeTracks(idx, [raw('A', 'B', now + 399 * 86400)], now + 400 * 86400); // later merge prunes what has aged out
   assert.deepEqual(idx.get(normKey('A', 'B')).recent, [now + 399 * 86400]);
+
+  const boundaryIdx = new Map();
+  const t0 = 100 * 86400, tExact = t0 + 365 * 86400;
+  mergeTracks(boundaryIdx, [raw('A', 'B', t0)], t0);
+  mergeTracks(boundaryIdx, [raw('A', 'B', tExact)], tExact);
+  assert.deepEqual(boundaryIdx.get(normKey('A', 'B')).recent, [tExact]);
 });
 test('formatTooltip shows plays within the window', () => {
   const now = Date.UTC(2026, 9, 10, 12) / 1000, d = 86400, last = now - 7 * d;
@@ -267,6 +284,11 @@ test('aggregateEntries: across files, dedupe, last only from plays, re-import is
   assert.deepEqual(a, { starts: 3, plays: 1, skips: 2, msPlayed: 203000, last: Date.parse('2020-01-01T00:00:00Z') / 1000 });
   assert.deepEqual(run(), run());
   assert.equal(run().get(U2).starts, 1);
+
+  const outOfOrder = [entry({ ts: '2020-03-01T00:00:00Z' }), entry({ ts: '2020-01-01T00:00:00Z' })];
+  const res = SH.aggregateEntries(new Map(), outOfOrder);
+  assert.equal(res.firstTs, Date.parse('2020-01-01T00:00:00Z') / 1000);
+  assert.equal(res.lastTs, Date.parse('2020-03-01T00:00:00Z') / 1000);
 });
 
 test('isUsuallySkipped boundaries and custom thresholds', () => {
@@ -418,17 +440,21 @@ function matchesSimple(node, sel) {
 const PM = require('../played-markers.js');
 
 test('ROW selector matches modern row wrappers', () => {
-  assert.ok(PM.ROW, 'ROW selector must be defined and exported');
-  assert.match(PM.ROW, /\.main-trackList-trackListRow/);
-  assert.match(PM.ROW, /\[data-testid="tracklist-row"\]/);
-  assert.match(PM.ROW, /\[data-testid="track-row"\]/);
+  const r1 = mockElement('div', { class: 'main-trackList-trackListRow' });
+  const r2 = mockElement('div', { 'data-testid': 'tracklist-row' });
+  const r3 = mockElement('div', { 'data-testid': 'track-row' });
+  const unrelated = mockElement('div', { class: 'other-row' });
+  const root = mockElement('div', {}, [r1, r2, r3, unrelated]);
+  assert.deepEqual(root.querySelectorAll(PM.ROW), [r1, r2, r3]);
 });
 
 test('TITLE selector matches modern track title links', () => {
-  assert.ok(PM.TITLE, 'TITLE selector must be defined and exported');
-  assert.match(PM.TITLE, /\[data-testid="internal-track-link"\]/);
-  assert.match(PM.TITLE, /\.main-trackList-rowTitle/);
-  assert.match(PM.TITLE, /a\[href\*="\/track\/"\]/);
+  const t1 = mockElement('a', { 'data-testid': 'internal-track-link' });
+  const t2 = mockElement('span', { class: 'main-trackList-rowTitle' });
+  const t3 = mockElement('a', { href: '/track/4cOdK2wGLETKBW3PvgPWqT' });
+  const unrelated = mockElement('a', { href: '/album/4cOdK2wGLETKBW3PvgPWqT' });
+  const root = mockElement('div', {}, [t1, t2, t3, unrelated]);
+  assert.deepEqual(root.querySelectorAll(PM.TITLE), [t1, t2, t3]);
 });
 
 test('fiberInfo extracts track URI and name from React fiber', () => {
@@ -506,6 +532,9 @@ test('getLikedAnchor finds modern action buttons and fallbacks', () => {
   const legacyAdd = mockElement('button', { 'data-testid': 'add-button' });
   const row3 = mockElement('div', {}, [legacyAdd]);
   assert.equal(PM.getLikedAnchor(row3), legacyAdd);
+
+  // row with no gridcells and no buttons returns null and does not throw
+  assert.equal(PM.getLikedAnchor(mockElement('div')), null);
 });
 
 test('checkScanWarnings warns when container exists but no rows match ROW selector', () => {
@@ -649,6 +678,10 @@ test('lbPage: an edge second spanning pages keeps every id seen', () => {
   assert.deepEqual(p2.fresh.map((l) => l.track_metadata.track_name), ['c']);
   assert.deepEqual(p2.edge.ids.length, 3);
   assert.equal(lbPage([listen(10, 'A', 'a'), listen(10, 'A', 'b'), listen(10, 'A', 'c')], p2.edge).done, true);
+
+  const p2Omitted = lbPage([listen(10, 'A', 'b'), listen(10, 'A', 'c')], p1.edge);
+  assert.ok(p2Omitted.edge.ids.includes(p1.edge.ids[0]));
+  assert.equal(p2Omitted.edge.ids.length, 3);
 });
 
 test('sourceChange', () => {
@@ -889,6 +922,7 @@ test('mbNextSlot enforces >= 1050ms spacing and parseIsrcResponse handles hits, 
   assert.deepEqual(parseIsrcResponse(200, { recordings: [] }), { ok: true, mbid: null, retryable: false });
   assert.deepEqual(parseIsrcResponse(404, {}), { ok: true, mbid: null, retryable: false });
   assert.deepEqual(parseIsrcResponse(429, {}), { ok: false, mbid: null, retryable: true });
+  assert.deepEqual(parseIsrcResponse(500, {}), { ok: false, mbid: null, retryable: true });
   assert.deepEqual(parseIsrcResponse(503, {}), { ok: false, mbid: null, retryable: true });
   assert.deepEqual(parseIsrcResponse(400, {}), { ok: false, mbid: null, retryable: false });
 });
