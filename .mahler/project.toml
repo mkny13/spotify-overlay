@@ -13,7 +13,7 @@ rollback = "Revert the commit and reinstall, or remove the extension: `spicetify
 [environments]
 production = "The owner's Spotify desktop app (macOS, Spotify 1.3.2.x) patched by Spicetify 2.45.x, with played-markers.js in ~/.config/spicetify/Extensions/."
 local = "No local runtime besides Spotify itself. Pure logic runs under Node via node --test."
-ci = "GitHub Actions ubuntu-latest, Node 22, `node --test`. No secrets, no network."
+ci = "GitHub Actions ubuntu-latest, Node 22, `node --test`. No secrets, no network (a separate weekly workflow, upstream-check.yml, runs `node scripts/check-upstream.js` against live ListenBrainz and MusicBrainz)."
 isolation = "Verification never needs the Last.fm API key, ListenBrainz, network access or Spotify."
 
 [data]

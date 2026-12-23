@@ -1,0 +1,49 @@
+name: Upstream API check
+
+on:
+  schedule:
+    - cron: '0 9 * * 1'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  issues: write
+
+jobs:
+  check-upstream:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: '22'
+      - name: Check ListenBrainz and MusicBrainz API formats
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set +e
+          output=$(node scripts/check-upstream.js 2>&1)
+          status=$?
+          set -e
+          printf '%s\n' "$output"
+
+          if [ "$status" -eq 0 ]; then
+            exit 0
+          elif [ "$status" -eq 2 ]; then
+            echo "::warning::Upstream service unreachable (transient outage, not a format change)."
+            exit 0
+          elif [ "$status" -eq 1 ]; then
+            existing=$(gh issue list --state open --search "Upstream API format changed" --json title)
+            has_open=$(node -e '
+              const issues = JSON.parse(process.argv[1] || "[]");
+              process.stdout.write(issues.some((i) => i.title === "Upstream API format changed") ? "yes" : "no");
+            ' "$existing")
+            if [ "$has_open" = "no" ]; then
+              gh issue create \
+                --title "Upstream API format changed" \
+                --body "$(printf 'Automated weekly check detected an upstream API format or endpoint change.\n\n```\n%s\n```' "$output")"
+            fi
+            exit 1
+          else
+            exit "$status"
+          fi
