@@ -1,0 +1,21 @@
+{
+  "isrc": "GBUM71029604",
+  "recordings": [
+    {
+      "video": false,
+      "title": "Bohemian Rhapsody",
+      "first-release-date": "2024-10-29",
+      "length": 354320,
+      "id": "759d23d2-f48b-4197-a364-d9e00aa27bed",
+      "disambiguation": ""
+    },
+    {
+      "disambiguation": "",
+      "id": "b1a9c0e9-d987-4042-ae91-78d6a3267d69",
+      "length": 355106,
+      "title": "Bohemian Rhapsody",
+      "first-release-date": "1975-11-21",
+      "video": false
+    }
+  ]
+}

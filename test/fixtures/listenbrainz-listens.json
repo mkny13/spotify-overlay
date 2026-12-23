@@ -1,0 +1,340 @@
+{
+  "payload": {
+    "count": 4,
+    "latest_listen_ts": 1771414109,
+    "listens": [
+      {
+        "inserted_at": 1771414107,
+        "listened_at": 1771414109,
+        "recording_msid": "fd0cad33-ea33-453b-8155-1292379277db",
+        "track_metadata": {
+          "additional_info": {
+            "artist_mbids": [
+              "1c70a3fc-fa3c-4be1-8b55-c3192db8a884"
+            ],
+            "artist_names": [
+              "Röyksopp"
+            ],
+            "duration_ms": 402390,
+            "recording_mbid": "30d08f4c-d825-4ae1-b79c-44242cddd7c0",
+            "release_group_mbid": "1d98b0bc-5832-49d2-a93e-463032631a2f",
+            "release_mbid": "f1418001-7f1e-46af-bfdb-95faeded8841",
+            "submission_client": "navidrome",
+            "submission_client_version": "0.58.0 (9dbe0c18)",
+            "tracknumber": 10
+          },
+          "artist_name": "Röyksopp",
+          "mbid_mapping": {
+            "artist_mbids": [
+              "1c70a3fc-fa3c-4be1-8b55-c3192db8a884"
+            ],
+            "artists": [
+              {
+                "artist_credit_name": "Röyksopp",
+                "artist_mbid": "1c70a3fc-fa3c-4be1-8b55-c3192db8a884",
+                "join_phrase": ""
+              }
+            ],
+            "caa_id": 32916450708,
+            "caa_release_mbid": "f1418001-7f1e-46af-bfdb-95faeded8841",
+            "recording_mbid": "30d08f4c-d825-4ae1-b79c-44242cddd7c0",
+            "recording_name": "Some Resolve",
+            "release_group_mbid": "1d98b0bc-5832-49d2-a93e-463032631a2f",
+            "release_mbid": "e96c2e7b-94fd-4fbe-9c44-1a27d8664825",
+            "url_rels": [
+              {
+                "type": "free streaming",
+                "url": "https://www.deezer.com/track/1787299817"
+              },
+              {
+                "type": "streaming",
+                "url": "https://tidal.com/track/243062918"
+              },
+              {
+                "type": "purchase for download",
+                "url": "https://royksopp.bandcamp.com/track/some-resolve"
+              },
+              {
+                "type": "free streaming",
+                "url": "https://royksopp.bandcamp.com/track/some-resolve"
+              },
+              {
+                "type": "free streaming",
+                "url": "https://open.spotify.com/track/7H7RaiZoTNPwjNLygV4fXQ"
+              }
+            ]
+          },
+          "release_name": "Profound Mysteries II",
+          "track_name": "Some Resolve"
+        },
+        "user_name": "example"
+      },
+      {
+        "inserted_at": 1771413900,
+        "listened_at": 1771413706,
+        "recording_msid": "e0f102e3-e1ea-4b24-8fa7-f7df48f80afc",
+        "track_metadata": {
+          "additional_info": {
+            "artist_mbids": [
+              "1c70a3fc-fa3c-4be1-8b55-c3192db8a884",
+              "f3f9e76a-0685-4a9a-97d1-6fa2b50f9fba"
+            ],
+            "artist_names": [
+              "Röyksopp",
+              "Susanne Sundfør"
+            ],
+            "duration_ms": 326560,
+            "recording_mbid": "46f0b53f-6731-457c-93e7-57cff0e5b0c2",
+            "release_group_mbid": "1d98b0bc-5832-49d2-a93e-463032631a2f",
+            "release_mbid": "f1418001-7f1e-46af-bfdb-95faeded8841",
+            "submission_client": "navidrome",
+            "submission_client_version": "0.58.0 (9dbe0c18)",
+            "tracknumber": 9
+          },
+          "artist_name": "Röyksopp feat. Susanne Sundfør",
+          "mbid_mapping": {
+            "artist_mbids": [
+              "1c70a3fc-fa3c-4be1-8b55-c3192db8a884",
+              "f3f9e76a-0685-4a9a-97d1-6fa2b50f9fba"
+            ],
+            "artists": [
+              {
+                "artist_credit_name": "Röyksopp",
+                "artist_mbid": "1c70a3fc-fa3c-4be1-8b55-c3192db8a884",
+                "join_phrase": " feat. "
+              },
+              {
+                "artist_credit_name": "Susanne Sundfør",
+                "artist_mbid": "f3f9e76a-0685-4a9a-97d1-6fa2b50f9fba",
+                "join_phrase": ""
+              }
+            ],
+            "caa_id": 32916450708,
+            "caa_release_mbid": "f1418001-7f1e-46af-bfdb-95faeded8841",
+            "recording_mbid": "46f0b53f-6731-457c-93e7-57cff0e5b0c2",
+            "recording_name": "Tell Him",
+            "release_group_mbid": "1d98b0bc-5832-49d2-a93e-463032631a2f",
+            "release_mbid": "e96c2e7b-94fd-4fbe-9c44-1a27d8664825",
+            "url_rels": [
+              {
+                "type": "purchase for download",
+                "url": "https://royksopp.bandcamp.com/track/tell-him"
+              },
+              {
+                "type": "free streaming",
+                "url": "https://www.deezer.com/track/1787299807"
+              },
+              {
+                "type": "free streaming",
+                "url": "https://royksopp.bandcamp.com/track/tell-him"
+              },
+              {
+                "type": "streaming",
+                "url": "https://tidal.com/track/243062917"
+              },
+              {
+                "type": "free streaming",
+                "url": "https://open.spotify.com/track/2IptkwA6pNq5DxQoP4N0AJ"
+              }
+            ]
+          },
+          "release_name": "Profound Mysteries II",
+          "track_name": "Tell Him"
+        },
+        "user_name": "example"
+      },
+      {
+        "inserted_at": 1770230579,
+        "listened_at": 1770229140,
+        "recording_msid": "b7a2fd03-d9bf-4da4-90fd-e763d3befdc8",
+        "track_metadata": {
+          "additional_info": {
+            "artist_names": [
+              "Christian Löffler",
+              "Shallou"
+            ],
+            "discnumber": 1,
+            "duration_ms": 258409,
+            "isrc": "QMFMF2525499",
+            "music_service": "spotify.com",
+            "origin_url": "https://open.spotify.com/track/6RRWx6tSANzySd8i8XVMVX",
+            "release_artist_name": "Christian Löffler",
+            "release_artist_names": [
+              "Christian Löffler"
+            ],
+            "spotify_album_artist_ids": [
+              "https://open.spotify.com/artist/3tSvlEzeDnVbQJBTkIA6nO"
+            ],
+            "spotify_album_id": "https://open.spotify.com/album/0BHheZxTmxC2fZh6mbCVx2",
+            "spotify_artist_ids": [
+              "https://open.spotify.com/artist/3tSvlEzeDnVbQJBTkIA6nO",
+              "https://open.spotify.com/artist/7C3Cbtr2PkH2l4tOGhtCsk"
+            ],
+            "spotify_id": "https://open.spotify.com/track/6RRWx6tSANzySd8i8XVMVX",
+            "submission_client": "listenbrainz",
+            "tracknumber": 10
+          },
+          "artist_name": "Christian Löffler, Shallou",
+          "mbid_mapping": {
+            "artist_mbids": [
+              "a0d91c38-f5dc-487b-9b30-b67de1e7489e",
+              "b87bd286-3b5f-448e-9364-11d68823c1db"
+            ],
+            "artists": [
+              {
+                "artist_credit_name": "Christian Löffler",
+                "artist_mbid": "a0d91c38-f5dc-487b-9b30-b67de1e7489e",
+                "join_phrase": " feat. "
+              },
+              {
+                "artist_credit_name": "Shallou",
+                "artist_mbid": "b87bd286-3b5f-448e-9364-11d68823c1db",
+                "join_phrase": ""
+              }
+            ],
+            "caa_id": 44165292732,
+            "caa_release_mbid": "0269f70a-ebae-4c59-87bf-f41a9b1981a0",
+            "recording_mbid": "20d90dbb-451a-47de-a0aa-bd00eea1ae40",
+            "recording_name": "Closer",
+            "release_group_mbid": "089049f0-b4fc-4c55-a63f-162755df3c35",
+            "release_mbid": "0269f70a-ebae-4c59-87bf-f41a9b1981a0",
+            "url_rels": [
+              {
+                "type": "free streaming",
+                "url": "https://open.spotify.com/track/25s9f4TrrZZzZTYjA8NE19"
+              },
+              {
+                "type": "purchase for download",
+                "url": "https://www.beatport.com/track/-/22792770"
+              },
+              {
+                "type": "purchase for download",
+                "url": "https://www.beatport.com/track/-/22464203"
+              },
+              {
+                "type": "free streaming",
+                "url": "https://christianloffler.bandcamp.com/track/closer-feat-shallou"
+              },
+              {
+                "type": "streaming",
+                "url": "https://music.apple.com/de/song/1852510489"
+              },
+              {
+                "type": "purchase for download",
+                "url": "https://music.apple.com/de/song/1852510489"
+              },
+              {
+                "type": "purchase for download",
+                "url": "https://christianloffler.bandcamp.com/track/closer-feat-shallou"
+              },
+              {
+                "type": "free streaming",
+                "url": "https://www.deezer.com/track/3679156822"
+              },
+              {
+                "type": "streaming",
+                "url": "https://tidal.com/track/476809881"
+              }
+            ]
+          },
+          "release_name": "Until We Meet Again",
+          "track_name": "Closer (feat. Shallou)"
+        },
+        "user_name": "example"
+      },
+      {
+        "inserted_at": 1770224628,
+        "listened_at": 1770223537,
+        "recording_msid": "5f99852c-3e23-465e-b5a4-8381fa1cbfb1",
+        "track_metadata": {
+          "additional_info": {
+            "artist_names": [
+              "Kiasmos"
+            ],
+            "discnumber": 1,
+            "duration_ms": 360705,
+            "isrc": "GBWZD1406203",
+            "music_service": "spotify.com",
+            "origin_url": "https://open.spotify.com/track/2bB6iDVgm25WkYv0yBz1BD",
+            "release_artist_name": "Kiasmos",
+            "release_artist_names": [
+              "Kiasmos"
+            ],
+            "spotify_album_artist_ids": [
+              "https://open.spotify.com/artist/6X8lhZ7YaRUBlOsOYimlyD"
+            ],
+            "spotify_album_id": "https://open.spotify.com/album/7pBDu7nc2KaMsh0SfZMc2d",
+            "spotify_artist_ids": [
+              "https://open.spotify.com/artist/6X8lhZ7YaRUBlOsOYimlyD"
+            ],
+            "spotify_id": "https://open.spotify.com/track/2bB6iDVgm25WkYv0yBz1BD",
+            "submission_client": "listenbrainz",
+            "tracknumber": 3
+          },
+          "artist_name": "Kiasmos",
+          "mbid_mapping": {
+            "artist_mbids": [
+              "3252542b-98a7-48ba-9861-7a612b16c227"
+            ],
+            "artists": [
+              {
+                "artist_credit_name": "Kiasmos",
+                "artist_mbid": "3252542b-98a7-48ba-9861-7a612b16c227",
+                "join_phrase": ""
+              }
+            ],
+            "caa_id": 8779262560,
+            "caa_release_mbid": "dac46d09-412c-4e23-a3a6-9348ec554d7e",
+            "recording_mbid": "e9958c16-b961-4f49-a595-74cab94dbe64",
+            "recording_name": "Looped",
+            "release_group_mbid": "8f3d55a7-efea-419b-add8-2a5469c2e014",
+            "release_mbid": "73e4a3e9-bb1d-4243-9c1b-f285fc842248",
+            "url_rels": [
+              {
+                "type": "free streaming",
+                "url": "https://open.spotify.com/track/4bwQt4sjaPe0ZU0gI8FPKP"
+              },
+              {
+                "type": "purchase for download",
+                "url": "https://kiasmos.bandcamp.com/track/looped"
+              },
+              {
+                "type": "purchase for download",
+                "url": "https://open.qobuz.com/track/58583578"
+              },
+              {
+                "type": "streaming",
+                "url": "https://open.qobuz.com/track/58583578"
+              },
+              {
+                "type": "free streaming",
+                "url": "https://kiasmos.bandcamp.com/track/looped"
+              },
+              {
+                "type": "streaming",
+                "url": "https://music.apple.com/us/song/1451077338"
+              },
+              {
+                "type": "free streaming",
+                "url": "https://www.deezer.com/track/625689732"
+              },
+              {
+                "type": "streaming",
+                "url": "https://tidal.com/track/103318518"
+              },
+              {
+                "type": "purchase for download",
+                "url": "https://music.apple.com/us/song/1451077338"
+              }
+            ]
+          },
+          "release_name": "Kiasmos",
+          "track_name": "Looped"
+        },
+        "user_name": "example"
+      }
+    ],
+    "oldest_listen_ts": 1160599019,
+    "user_id": "example"
+  }
+}
