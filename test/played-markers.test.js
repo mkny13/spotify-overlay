@@ -1,7 +1,7 @@
 process.env.TZ = 'UTC';
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const { normKey, looseKey, exactKey, parseTrack, mergeTracks, lookup, markerKind, formatTooltip, playerLabel, planJukeboxAdd, jukeboxToast, JUKEBOX_DEFAULT_ID, pagesToFetch, capMap, skipMarkerPlan, readSettings, syncMode, lbPage, sourceChange, LB_COUNT, isSourceStale, formatSyncStatus, normalizeSpotifyTrackUri, parseListenMbid, mergeMbids, resolveMbidForUri, needsIsrcResolution, mbNextSlot, parseIsrcResponse, flushDirty, sameSet, pollDue } = require('../played-markers.js');
+const { normKey, looseKey, exactKey, parseTrack, mergeTracks, lookup, markerKind, formatTooltip, playerLabel, planJukeboxAdd, jukeboxToast, JUKEBOX_DEFAULT_ID, pagesToFetch, capMap, skipMarkerPlan, readSettings, syncMode, lbPage, sourceChange, LB_COUNT, isSourceStale, formatSyncStatus, normalizeSpotifyTrackUri, parseListenMbid, mergeMbids, resolveMbidForUri, needsIsrcResolution, mbNextSlot, parseIsrcResponse, flushDirty, sameSet, pollDue, serializeAsync, decorateResolvedRows } = require('../played-markers.js');
 
 const same = (a, b) => assert.equal(normKey(...a), normKey(...b), `${a} vs ${b}`);
 const differ = (a, b) => assert.notEqual(normKey(...a), normKey(...b), `${a} vs ${b}`);
@@ -1025,4 +1025,71 @@ test('pollDue: hidden vs visible and threshold boundaries', () => {
   assert.equal(pollDue(true, 1000, 11_000, 10_000), true);
   assert.equal(pollDue(true, 1000, 15_000, 10_000), true);
   assert.equal(pollDue(true, 1000, 1000, 0), true);
+});
+
+test('decorateResolvedRows: skips reused row whose URI changed during async metadata resolution', () => {
+  const rowStillMatches = { uri: 'spotify:track:aaa' };
+  const rowReused = { uri: 'spotify:track:bbb' };
+  const rowCleared = { uri: 'spotify:track:ccc' };
+  const todo = [
+    { row: rowStillMatches, info: { uri: 'spotify:track:aaa' } },
+    { row: rowReused, info: { uri: 'spotify:track:aaa2' } },
+    { row: rowCleared, info: { uri: 'spotify:track:ccc' } },
+  ];
+  // Simulate virtualized rowCleared losing its track info (e.g. unmounted/recycled)
+  rowCleared.uri = null;
+  const metaMap = new Map([
+    ['spotify:track:aaa', { artist: 'Artist A', title: 'Track A' }],
+    ['spotify:track:aaa2', { artist: 'Artist A2', title: 'Track A2' }],
+    ['spotify:track:ccc', { artist: 'Artist C', title: 'Track C' }],
+  ]);
+  const decorated = [];
+  decorateResolvedRows(
+    todo,
+    (uri) => metaMap.get(uri),
+    (row) => (row.uri ? { uri: row.uri } : null),
+    (row, info, artist, title) => decorated.push({ row, uri: info.uri, artist, title })
+  );
+  assert.deepEqual(decorated, [
+    { row: rowStillMatches, uri: 'spotify:track:aaa', artist: 'Artist A', title: 'Track A' },
+  ]);
+});
+
+test('serializeAsync: prevents overlapping runs and coalesces triggers during an in-flight run into one follow-up', async () => {
+  let active = 0;
+  let maxActive = 0;
+  let runs = 0;
+  let releaseFirst;
+  const runner = serializeAsync(async () => {
+    runs++;
+    active++;
+    maxActive = Math.max(maxActive, active);
+    if (runs === 1) {
+      await new Promise((r) => { releaseFirst = r; });
+    }
+    active--;
+  });
+
+  const p1 = runner();
+  assert.equal(runs, 1);
+  assert.equal(active, 1);
+
+  // Multiple concurrent triggers while in-flight should not start overlapping runs
+  const p2 = runner();
+  const p3 = runner();
+  await Promise.all([p2, p3]);
+  assert.equal(runs, 1);
+  assert.equal(active, 1);
+
+  // Finishing the first run triggers exactly one coalesced follow-up run
+  releaseFirst();
+  await p1;
+  assert.equal(runs, 2);
+  assert.equal(maxActive, 1);
+  assert.equal(active, 0);
+
+  // Subsequent trigger after idle runs normally
+  await runner();
+  assert.equal(runs, 3);
+  assert.equal(maxActive, 1);
 });
