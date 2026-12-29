@@ -884,6 +884,37 @@ function pollDue(visible, lastAt, now, minMs) {
   return Boolean(visible) && now - lastAt >= minMs;
 }
 
+/**
+ * Coordinates playlist refreshes so non-forced calls share any in-flight refresh,
+ * forced calls share an in-flight forced refresh, and a forced call arriving during
+ * a non-forced refresh awaits it (even on rejection) before starting a forced run.
+ */
+function createPlaylistRefreshCoordinator(run) {
+  let active = null; // { promise, force }
+  let pendingForced = null;
+
+  return function refresh({ force = false, onStatus = () => {} } = {}) {
+    if (active) {
+      if (!force || active.force) return active.promise;
+      if (!pendingForced) {
+        const prev = active.promise;
+        const startForced = () => {
+          pendingForced = null;
+          return refresh({ force: true, onStatus });
+        };
+        pendingForced = prev.then(startForced, startForced);
+      }
+      return pendingForced;
+    }
+    let p;
+    p = (async () => run({ force: Boolean(force), onStatus }))().finally(() => {
+      if (active && active.promise === p) active = null;
+    });
+    active = { promise: p, force: Boolean(force) };
+    return p;
+  };
+}
+
 if (typeof module !== 'undefined') {
   module.exports = {
     parseTracksResponse,
@@ -955,6 +986,7 @@ if (typeof module !== 'undefined') {
     flushDirty,
     sameSet,
     pollDue,
+    createPlaylistRefreshCoordinator,
   };
 }
 
@@ -1890,7 +1922,7 @@ if (typeof window !== 'undefined') {
   // Each lookup lists the playlists and re-reads only the ones that changed (snapshot ids) or, without snapshot ids, went stale.
   const PL_PREFIX = 'pl:';
   const plCache = new Map();
-  let plLoaded = false, plListing = null, plRefresh = null;
+  let plLoaded = false, plListing = null;
   async function loadPlCache() {
     if (plLoaded) return;
     const range = IDBKeyRange.bound(PL_PREFIX, PL_PREFIX + '￿');
@@ -1927,46 +1959,42 @@ if (typeof window !== 'undefined') {
     return list;
   }
   /** Brings plCache up to date. Returns {total, read, failed: [{uri, name, error}]}. */
-  function refreshPlaylists({ force = false, onStatus = () => {} } = {}) {
-    if (plRefresh) return plRefresh; // one refresh at a time; concurrent callers share it
-    plRefresh = (async () => {
-      await loadPlCache();
-      onStatus('Listing your playlists…');
-      if (force) plListing = null;
-      let list;
-      try { list = await listPlaylists(); }
-      catch (e) {
-        if (!plCache.size) throw e;
-        log('playlist listing failed; using the cached lists', e);
-        return { total: plCache.size, read: 0, failed: [], stale: (e && e.message) || String(e) };
+  const refreshPlaylists = createPlaylistRefreshCoordinator(async ({ force, onStatus }) => {
+    await loadPlCache();
+    onStatus('Listing your playlists…');
+    if (force) plListing = null;
+    let list;
+    try { list = await listPlaylists(); }
+    catch (e) {
+      if (!plCache.size) throw e;
+      log('playlist listing failed; using the cached lists', e);
+      return { total: plCache.size, read: 0, failed: [], stale: (e && e.message) || String(e) };
+    }
+    const byUri = new Map(list.map((p) => [p.uri, p]));
+    const plan = planPlaylistRefresh(list, plCache, { force, now: Date.now() / 1000, maxAgeSec: PL_MAX_AGE_SEC, format: PL_FORMAT });
+    const failed = [];
+    let next = 0, read = 0;
+    const worker = async () => {
+      while (next < plan.fetch.length) {
+        const p = byUri.get(plan.fetch[next++]);
+        try {
+          const c = await Spicetify.Platform.PlaylistAPI.getContents(p.uri, { limit: 1e7 });
+          const rec = { v: PL_FORMAT, uri: p.uri, name: p.name, owned: p.owned, snapshot: p.snapshot, readAt: Math.floor(Date.now() / 1000), entries: ((c && c.items) || []).map(playlistEntry).filter(Boolean) };
+          const tx = db.transaction('meta', 'readwrite'); tx.objectStore('meta').put(rec, PL_PREFIX + p.uri); await done(tx);
+          plCache.set(p.uri, rec);
+        } catch (e) { failed.push({ uri: p.uri, name: p.name, error: (e && e.message) || String(e) }); }
+        onStatus(`Reading playlists that changed: ${++read}/${plan.fetch.length}`);
       }
-      const byUri = new Map(list.map((p) => [p.uri, p]));
-      const plan = planPlaylistRefresh(list, plCache, { force, now: Date.now() / 1000, maxAgeSec: PL_MAX_AGE_SEC, format: PL_FORMAT });
-      const failed = [];
-      let next = 0, read = 0;
-      const worker = async () => {
-        while (next < plan.fetch.length) {
-          const p = byUri.get(plan.fetch[next++]);
-          try {
-            const c = await Spicetify.Platform.PlaylistAPI.getContents(p.uri, { limit: 1e7 });
-            const rec = { v: PL_FORMAT, uri: p.uri, name: p.name, owned: p.owned, snapshot: p.snapshot, readAt: Math.floor(Date.now() / 1000), entries: ((c && c.items) || []).map(playlistEntry).filter(Boolean) };
-            const tx = db.transaction('meta', 'readwrite'); tx.objectStore('meta').put(rec, PL_PREFIX + p.uri); await done(tx);
-            plCache.set(p.uri, rec);
-          } catch (e) { failed.push({ uri: p.uri, name: p.name, error: (e && e.message) || String(e) }); }
-          onStatus(`Reading playlists that changed: ${++read}/${plan.fetch.length}`);
-        }
-      };
-      await Promise.all([worker(), worker(), worker(), worker()]);
-      for (const p of plan.reuse) { const c = plCache.get(p); const l = byUri.get(p); if (c && (c.name !== l.name || c.owned !== l.owned)) Object.assign(c, { name: l.name, owned: l.owned }); }
-      if (plan.gone.length) {
-        const tx = db.transaction('meta', 'readwrite');
-        plan.gone.forEach((u) => { tx.objectStore('meta').delete(PL_PREFIX + u); plCache.delete(u); });
-        await done(tx);
-      }
-      return { total: list.length, read: plan.fetch.length - failed.length, failed };
-    })().finally(() => { plRefresh = null; });
-    return plRefresh;
-  }
+    };
+    await Promise.all([worker(), worker(), worker(), worker()]);
+    for (const p of plan.reuse) { const c = plCache.get(p); const l = byUri.get(p); if (c && (c.name !== l.name || c.owned !== l.owned)) Object.assign(c, { name: l.name, owned: l.owned }); }
+    if (plan.gone.length) {
+      const tx = db.transaction('meta', 'readwrite');
+      plan.gone.forEach((u) => { tx.objectStore('meta').delete(PL_PREFIX + u); plCache.delete(u); });
+      await done(tx);
+    }
+    return { total: list.length, read: plan.fetch.length - failed.length, failed };
+  });
   /** Artist and title for a track URI: now playing, the web API (resolveMeta), then GraphQL getTrack. null if none answer. */
   async function trackMeta(uri) {
     const item = Spicetify.Player && Spicetify.Player.data && Spicetify.Player.data.item;
