@@ -867,6 +867,19 @@ async function flushDirty(sets, write) {
   }
 }
 
+/** True when two Sets have the same size and every member of a is in b. */
+function sameSet(a, b) {
+  if (a === b) return true;
+  if (!a || !b || a.size !== b.size) return false;
+  for (const v of a) if (!b.has(v)) return false;
+  return true;
+}
+
+/** True only when the document is visible and at least minMs has elapsed since lastAt. */
+function pollDue(visible, lastAt, now, minMs) {
+  return Boolean(visible) && now - lastAt >= minMs;
+}
+
 if (typeof module !== 'undefined') {
   module.exports = {
     parseTracksResponse,
@@ -936,6 +949,8 @@ if (typeof module !== 'undefined') {
     selectUnheard,
     unheardButtonLabel,
     flushDirty,
+    sameSet,
+    pollDue,
   };
 }
 
@@ -1393,8 +1408,11 @@ if (typeof window !== 'undefined') {
     const id = cfg.jukebox;
     try {
       const c = await Spicetify.Platform.PlaylistAPI.getContents(jukeboxUri());
-      jukeboxSet = new Set((c.items || []).map((i) => i.uri).filter(Boolean));
-      jukeboxId = id; jukeboxLoaded = true; lastJukeboxRefresh = Date.now(); version++; schedule();
+      const nextSet = new Set((c.items || []).map((i) => i.uri).filter(Boolean));
+      const changed = !sameSet(jukeboxSet, nextSet);
+      jukeboxSet = nextSet;
+      jukeboxId = id; jukeboxLoaded = true; lastJukeboxRefresh = Date.now();
+      if (changed) { version++; schedule(); }
     } catch (e) { log('jukebox refresh failed', e); }
     finally { jukeboxRefreshing = false; }
   }
@@ -1529,6 +1547,12 @@ if (typeof window !== 'undefined') {
   const LIB = Spicetify.Platform && Spicetify.Platform.LibraryAPI;
   const likedCache = new Map();
   let likedWarned = false;
+  let lastLikedRefresh = 0;
+  function refreshLiked() {
+    likedCache.clear();
+    lastLikedRefresh = Date.now();
+    schedule();
+  }
   async function fetchLiked(uris) {
     if (!LIB || !LIB.contains) { if (!likedWarned) { likedWarned = true; log('LibraryAPI.contains unavailable; Liked hearts disabled'); } return; }
     for (const batch of batchUris(uris, 50, likedCache)) {
@@ -1574,7 +1598,9 @@ if (typeof window !== 'undefined') {
     const ev = LIB && LIB.getEvents && LIB.getEvents();
     if (ev && ev.addListener) ['operation_complete', 'update'].forEach((t) => ev.addListener(t, () => { likedCache.clear(); version++; schedule(); }));
   } catch (e) { log('library events unavailable', e); }
-  setInterval(() => { likedCache.clear(); version++; schedule(); }, 60 * 1000); // fallback re-check
+  setInterval(() => {
+    if (pollDue(document.visibilityState === 'visible', lastLikedRefresh, Date.now(), 0)) refreshLiked();
+  }, 60 * 1000); // fallback re-check, paused while hidden
 
   const ACTION_BAR = '.main-actionBar-ActionBarRow, [data-testid="action-bar-row"]';
   const currentPath = () => (Spicetify.Platform && Spicetify.Platform.History && Spicetify.Platform.History.location && Spicetify.Platform.History.location.pathname) || location.pathname || '';
@@ -1625,10 +1651,11 @@ if (typeof window !== 'undefined') {
       const infos = rows.map(rowInfo);
       checkScanWarnings(document, rows, infos, console.warn, scanWarnState);
       await fetchLiked(infos.filter(Boolean).map((i) => i.uri));
+      const hourBucket = Math.floor(Date.now() / 3600000);
       for (const row of rows) {
         const info = rowInfo(row);
         if (!info) continue;
-        const stamp = `${info.uri}|${version}|${index.size}|${mbids.size}|${streams.size}|${cfg.skipMinStarts}|${cfg.skipMinRate}|${likedCache.get(info.uri)}`;
+        const stamp = `${info.uri}|${version}|${index.size}|${mbids.size}|${streams.size}|${cfg.skipMinStarts}|${cfg.skipMinRate}|${likedCache.get(info.uri)}|${hourBucket}`;
         if (row.dataset.pmStamp === stamp) continue;
         row.dataset.pmStamp = stamp;
         jukeboxBadge(row, info);
@@ -1985,13 +2012,17 @@ if (typeof window !== 'undefined') {
   sync();
   refreshJukebox();
   setInterval(sync, 10 * 60 * 1000);
-  setInterval(refreshJukebox, 30 * 1000);
+  setInterval(() => {
+    if (pollDue(document.visibilityState === 'visible', lastJukeboxRefresh, Date.now(), 0)) refreshJukebox();
+  }, 30 * 1000);
   document.addEventListener('visibilitychange', () => {
-    if (document.visibilityState === 'visible') {
-      const now = Date.now();
-      if (now - lastJukeboxRefresh > 10 * 1000) {
-        refreshJukebox();
-      }
+    const visible = document.visibilityState === 'visible';
+    const now = Date.now();
+    if (pollDue(visible, lastJukeboxRefresh, now, 10 * 1000)) {
+      refreshJukebox();
+    }
+    if (pollDue(visible, lastLikedRefresh, now, 60 * 1000)) {
+      refreshLiked();
     }
   });
   log('ready;', index.size, 'keys');
