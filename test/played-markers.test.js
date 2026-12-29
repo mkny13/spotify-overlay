@@ -1,7 +1,7 @@
 process.env.TZ = 'UTC';
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const { normKey, looseKey, exactKey, parseTrack, mergeTracks, lookup, markerKind, formatTooltip, playerLabel, planJukeboxAdd, jukeboxToast, JUKEBOX_DEFAULT_ID, pagesToFetch, capMap, skipMarkerPlan, readSettings, syncMode, lbPage, sourceChange, LB_COUNT, isSourceStale, formatSyncStatus, normalizeSpotifyTrackUri, parseListenMbid, mergeMbids, resolveMbidForUri, needsIsrcResolution, mbNextSlot, parseIsrcResponse, flushDirty } = require('../played-markers.js');
+const { normKey, looseKey, exactKey, parseTrack, mergeTracks, lookup, markerKind, formatTooltip, playerLabel, planJukeboxAdd, jukeboxToast, JUKEBOX_DEFAULT_ID, pagesToFetch, capMap, skipMarkerPlan, readSettings, syncMode, lbPage, sourceChange, LB_COUNT, isSourceStale, formatSyncStatus, normalizeSpotifyTrackUri, parseListenMbid, mergeMbids, resolveMbidForUri, needsIsrcResolution, mbNextSlot, parseIsrcResponse, flushDirty, sameSet, pollDue } = require('../played-markers.js');
 
 const same = (a, b) => assert.equal(normKey(...a), normKey(...b), `${a} vs ${b}`);
 const differ = (a, b) => assert.notEqual(normKey(...a), normKey(...b), `${a} vs ${b}`);
@@ -991,4 +991,20 @@ test('flushDirty: null sets are accepted and yield empty arrays', async () => {
   });
   assert.deepEqual(received, [['k1'], [], []]);
   assert.deepEqual([...s1], []);
+});
+
+test('sameSet: equal sets in different insertion order, same size different members, different sizes, and empty sets', () => {
+  assert.equal(sameSet(new Set(['a', 'b', 'c']), new Set(['c', 'a', 'b'])), true);
+  assert.equal(sameSet(new Set(['a', 'b']), new Set(['a', 'c'])), false);
+  assert.equal(sameSet(new Set(['a', 'b']), new Set(['a'])), false);
+  assert.equal(sameSet(new Set(), new Set()), true);
+});
+
+test('pollDue: hidden vs visible and threshold boundaries', () => {
+  assert.equal(pollDue(false, 0, 1e9, 0), false);
+  assert.equal(pollDue(false, 0, 1e9, 10_000), false);
+  assert.equal(pollDue(true, 1000, 10_999, 10_000), false);
+  assert.equal(pollDue(true, 1000, 11_000, 10_000), true);
+  assert.equal(pollDue(true, 1000, 15_000, 10_000), true);
+  assert.equal(pollDue(true, 1000, 1000, 0), true);
 });
