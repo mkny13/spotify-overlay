@@ -51,3 +51,33 @@ test('unheardButtonLabel: returns Hide played when not hidden, Show all (N hidde
   assert.equal(unheardButtonLabel(true, 12), 'Show all (12 hidden)');
   assert.equal(unheardButtonLabel(true, 0), 'Show all (0 hidden)');
 });
+
+test('isUnheard and selectUnheard with stores: MBID-only and streams-only tracks count as heard', () => {
+  const idx = build(raw('Title Artist', 'Title Song'));
+  const mbidTrack = { uri: 'spotify:track:mbid1', artist: 'MBID Artist', title: 'Variant Title' };
+  const streamTrack = { uri: 'spotify:track:stream1', artist: 'Stream Artist', title: 'Stream Only' };
+  const unheardTrack = { uri: 'spotify:track:unheard1', artist: 'Noone', title: 'Never Played' };
+  const tracks = [
+    { uri: 'spotify:track:title1', artist: 'Title Artist', title: 'Title Song' },
+    mbidTrack,
+    streamTrack,
+    unheardTrack,
+  ];
+
+  const mbids = new Map([['rec-mbid-1', { last: NOW - 86400, count: 1, recent: [NOW - 86400] }]]);
+  const spotifyMbids = new Map([[mbidTrack.uri, 'rec-mbid-1']]);
+  const streams = new Map([[streamTrack.uri, { starts: 1, plays: 1, skips: 0, msPlayed: 60000, last: NOW - 86400 }]]);
+  const stores = { mbids, spotifyMbids, metaCache: new Map(), isrcCache: new Map(), streams };
+
+  assert.equal(isUnheard(idx, mbidTrack.artist, mbidTrack.title, { ...stores, uri: mbidTrack.uri }), false);
+  assert.equal(isUnheard(idx, streamTrack.artist, streamTrack.title, { ...stores, uri: streamTrack.uri }), false);
+  assert.equal(isUnheard(idx, unheardTrack.artist, unheardTrack.title, { ...stores, uri: unheardTrack.uri }), true);
+
+  const res = selectUnheard(tracks, idx, stores);
+  assert.deepEqual(res, {
+    uris: [unheardTrack.uri],
+    unheardCount: 1,
+    total: 4,
+    skipped: 0,
+  });
+});
