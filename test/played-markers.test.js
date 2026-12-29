@@ -625,7 +625,7 @@ test('readSettings: jukebox, user and trimming', () => {
   assert.equal(trimmed.values.user, 'bob');
   assert.equal(trimmed.values.apikey, 'abc');
   assert.ok(!('key' in trimmed.values));
-  assert.equal(trimmed.values.days, '30');
+  assert.equal(trimmed.values.days, 30);
 });
 test('syncMode', () => {
   assert.equal(syncMode({ sync: null, maxTs: 0 }), 'full-new');
@@ -776,6 +776,24 @@ test('readSettings: staleHours', () => {
   assert.equal(readSettings({ ...base, staleHours: 'abc' }).values.staleHours, 3);
   assert.equal(readSettings({ ...base, staleHours: ' 6 ' }).values.staleHours, 6);
   assert.equal(readSettings({ ...base, staleHours: '1.5' }).values.staleHours, 1.5);
+});
+
+test('readSettings: days, skipMinStarts, and skipMinRate', () => {
+  const base = { user: 'bob', key: 'k', jukebox: '' };
+  assert.equal(readSettings(base).values.days, 30);
+  assert.equal(readSettings(base).values.skipMinStarts, 5);
+  assert.equal(readSettings(base).values.skipMinRate, 60);
+
+  for (const bad of ['', '   ', '0', '-5', 'abc', 'Infinity']) {
+    assert.equal(readSettings({ ...base, days: bad }).values.days, 30);
+    assert.equal(readSettings({ ...base, skipMinStarts: bad }).values.skipMinStarts, 5);
+    assert.equal(readSettings({ ...base, skipMinRate: bad }).values.skipMinRate, 60);
+  }
+
+  const valid = readSettings({ ...base, days: ' 14 ', skipMinStarts: ' 10 ', skipMinRate: ' 75.5 ' });
+  assert.equal(valid.values.days, 14);
+  assert.equal(valid.values.skipMinStarts, 10);
+  assert.equal(valid.values.skipMinRate, 75.5);
 });
 
 // ----- MusicBrainz recording ID (MBID) matching -----

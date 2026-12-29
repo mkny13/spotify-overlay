@@ -525,19 +525,23 @@ function skipMarkerPlan(skipped, kind) {
   return { solo: !kind };
 }
 
+function parsePositiveNumber(raw, fallback) {
+  const s = String(raw ?? '').trim();
+  const n = Number(s);
+  return s !== '' && Number.isFinite(n) && n > 0 ? n : fallback;
+}
+
 // Raw settings-form strings -> values to store plus an optional warning. A bad jukebox id omits the key (keeps previous).
 function readSettings(form) {
-  const rawStale = String(form.staleHours ?? '').trim();
-  const parsedStale = parseFloat(rawStale);
   const values = {
-    skipMinStarts: form.skipMinStarts,
-    skipMinRate: form.skipMinRate,
+    skipMinStarts: parsePositiveNumber(form.skipMinStarts, DEFAULT_SKIP_MIN_STARTS),
+    skipMinRate: parsePositiveNumber(form.skipMinRate, DEFAULT_SKIP_MIN_RATE),
     user: String(form.user || '').trim() || 'mkny13',
     apikey: String(form.key || '').trim(),
     source: form.source === 'lastfm' ? 'lastfm' : 'listenbrainz',
     lbUser: String(form.lbUser || '').trim(),
-    days: form.days,
-    staleHours: rawStale !== '' && Number.isFinite(parsedStale) && parsedStale > 0 ? parsedStale : 3,
+    days: parsePositiveNumber(form.days, 30),
+    staleHours: parsePositiveNumber(form.staleHours, 3),
   };
   let warning = null;
   const jb = String(form.jukebox || '').trim();
@@ -1755,7 +1759,13 @@ if (typeof window !== 'undefined') {
   async function createCopy(sourceUri, name, uris) {
     const newUri = await Spicetify.Platform.RootlistAPI.createPlaylist(name, { before: 'start' });
     if (!newUri || newUri === sourceUri) throw new Error('could not create the new playlist');
-    for (let i = 0; i < uris.length; i += 100) await Spicetify.Platform.PlaylistAPI.add(newUri, uris.slice(i, i + 100), { after: 'end' });
+    try {
+      for (let i = 0; i < uris.length; i += 100) await Spicetify.Platform.PlaylistAPI.add(newUri, uris.slice(i, i + 100), { after: 'end' });
+    } catch (e) {
+      const err = e instanceof Error ? e : new Error(String(e));
+      err.createdUri = newUri;
+      throw err;
+    }
     return newUri;
   }
   function openCopyModal(sourceUri, source) {
@@ -1795,7 +1805,12 @@ if (typeof window !== 'undefined') {
         await createCopy(sourceUri, name, uris);
         toast(`Played markers: created "${name}" (${uris.length} tracks)`);
         Spicetify.PopupModal.hide();
-      } catch (e) { log('copy failed', e); toast('Played markers: copy failed (' + (e && e.message || e) + ')', true); $('pm-create').disabled = false; }
+      } catch (e) {
+        log('copy failed', e);
+        const partial = e && e.createdUri ? ` — partial playlist "${name}" was already created in Spotify` : '';
+        toast(`Played markers: copy failed (${(e && e.message) || e})${partial}`, true);
+        $('pm-create').disabled = false;
+      }
     };
     update();
     Spicetify.PopupModal.display({ title: `Copy "${source.name}" by last played`, content: el });
