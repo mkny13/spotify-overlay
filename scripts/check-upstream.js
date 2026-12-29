@@ -25,11 +25,43 @@ function checkListens(body) {
     return ['payload.listens is not a non-empty array'];
   }
   const problems = [];
-  if (!listens.some((listen) => parseTrack(listen))) {
-    problems.push('parseTrack accepted no listens');
+  const total = listens.length;
+  let trackCount = 0;
+  let mbidCount = 0;
+  let artistNamesCount = 0;
+  let hasSpotifyId = false;
+
+  for (const listen of listens) {
+    if (parseTrack(listen)) trackCount++;
+    if (parseListenMbid(listen)) mbidCount++;
+    const info = listen && typeof listen === 'object'
+      && listen.track_metadata && typeof listen.track_metadata === 'object'
+      && listen.track_metadata.additional_info;
+    if (info && typeof info === 'object') {
+      if (
+        Array.isArray(info.artist_names)
+        && info.artist_names.length > 0
+        && info.artist_names.every((n) => typeof n === 'string' && n.trim().length > 0)
+      ) {
+        artistNamesCount++;
+      }
+      if (typeof info.spotify_id === 'string' && info.spotify_id.trim().length > 0) {
+        hasSpotifyId = true;
+      }
+    }
   }
-  if (!listens.some((listen) => parseListenMbid(listen))) {
-    problems.push('parseListenMbid accepted no listens');
+
+  if (trackCount * 5 < total * 4) {
+    problems.push(`parseTrack accepted ${trackCount}/${total} listens (< 80%)`);
+  }
+  if (mbidCount * 5 < total * 4) {
+    problems.push(`parseListenMbid accepted ${mbidCount}/${total} listens (< 80%)`);
+  }
+  if (artistNamesCount * 5 < total * 4) {
+    problems.push(`additional_info.artist_names present on ${artistNamesCount}/${total} listens (< 80%)`);
+  }
+  if (!hasSpotifyId) {
+    problems.push('additional_info.spotify_id missing from all listens');
   }
   return problems;
 }
@@ -74,7 +106,7 @@ async function fetchWithRetry(url, {
         signal: AbortSignal.timeout(timeoutMs),
       });
       const status = res.status;
-      if (status === 429 || status >= 500) {
+      if (status === 408 || status === 429 || status >= 500) {
         lastError = `HTTP ${status}`;
       } else {
         const text = await res.text();
@@ -84,6 +116,9 @@ async function fetchWithRetry(url, {
           body = text ? JSON.parse(text) : null;
         } catch (err) {
           jsonError = err.message || String(err);
+        }
+        if (status === 403 && jsonError) {
+          return { reachable: false, error: 'HTTP 403 (non-JSON)' };
         }
         return { reachable: true, status, body, jsonError };
       }

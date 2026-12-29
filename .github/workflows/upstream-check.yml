@@ -8,6 +8,7 @@ on:
 permissions:
   contents: read
   issues: write
+  actions: read
 
 jobs:
   check-upstream:
@@ -31,6 +32,40 @@ jobs:
             exit 0
           elif [ "$status" -eq 2 ]; then
             echo "::warning::Upstream service unreachable (transient outage, not a format change)."
+            prev_run_id=$(gh api "repos/${GITHUB_REPOSITORY}/actions/workflows/upstream-check.yml/runs?status=completed&per_page=5" \
+              --jq "[.workflow_runs[] | select(.id != ${GITHUB_RUN_ID})][0].id // empty" 2>/dev/null || true)
+            prev_unreachable="no"
+            if [ -n "$prev_run_id" ]; then
+              job_ids=$(gh api "repos/${GITHUB_REPOSITORY}/actions/runs/${prev_run_id}/jobs" --jq '.jobs[].id' 2>/dev/null || true)
+              for job_id in $job_ids; do
+                annotations=$(gh api "repos/${GITHUB_REPOSITORY}/check-runs/${job_id}/annotations" 2>/dev/null || echo "[]")
+                has_warning=$(node -e '
+                  const list = JSON.parse(process.argv[1] || "[]");
+                  const hit = Array.isArray(list) && list.some((a) => typeof a.message === "string" && a.message.includes("Upstream service unreachable"));
+                  process.stdout.write(hit ? "yes" : "no");
+                ' "$annotations")
+                if [ "$has_warning" = "yes" ]; then
+                  prev_unreachable="yes"
+                  break
+                fi
+              done
+            fi
+            if [ "$prev_unreachable" = "yes" ]; then
+              existing=$(gh issue list --state open --search "Upstream API unreachable" --json number,title)
+              issue_number=$(node -e '
+                const issues = JSON.parse(process.argv[1] || "[]");
+                const match = issues.find((i) => i.title === "Upstream API unreachable");
+                process.stdout.write(match ? String(match.number) : "");
+              ' "$existing")
+              if [ -z "$issue_number" ]; then
+                gh issue create \
+                  --title "Upstream API unreachable" \
+                  --body "$(printf 'Automated weekly check detected consecutive weekly unreachable outages.\n\n```\n%s\n```' "$output")"
+              else
+                gh issue comment "$issue_number" \
+                  --body "$(printf 'Upstream API remains unreachable in this week'\''s check.\n\n```\n%s\n```' "$output")"
+              fi
+            fi
             exit 0
           elif [ "$status" -eq 1 ]; then
             existing=$(gh issue list --state open --search "Upstream API format changed" --json title)
