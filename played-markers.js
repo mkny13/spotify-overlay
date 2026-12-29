@@ -884,6 +884,44 @@ function pollDue(visible, lastAt, now, minMs) {
   return Boolean(visible) && now - lastAt >= minMs;
 }
 
+/**
+ * Wrap an async function so calls never overlap.
+ * Concurrent calls while a run is active coalesce into at most one follow-up run.
+ */
+function serializeAsync(fn) {
+  let inFlight = false;
+  let rescan = false;
+  return async function run() {
+    if (inFlight) {
+      rescan = true;
+      return;
+    }
+    inFlight = true;
+    try {
+      do {
+        rescan = false;
+        await fn();
+      } while (rescan);
+    } finally {
+      inFlight = false;
+    }
+  };
+}
+
+/**
+ * Decorate rows after async metadata resolution, skipping any row whose
+ * current track URI no longer matches the URI captured before awaiting.
+ */
+function decorateResolvedRows(todo, getMeta, getRowInfo, decorateFn) {
+  for (const { row, info } of todo) {
+    const m = getMeta(info.uri);
+    if (!m) continue;
+    const current = getRowInfo(row);
+    if (!current || current.uri !== info.uri) continue;
+    decorateFn(row, info, m.artist, m.title);
+  }
+}
+
 if (typeof module !== 'undefined') {
   module.exports = {
     parseTracksResponse,
@@ -955,6 +993,8 @@ if (typeof module !== 'undefined') {
     flushDirty,
     sameSet,
     pollDue,
+    serializeAsync,
+    decorateResolvedRows,
   };
 }
 
@@ -1645,7 +1685,7 @@ if (typeof window !== 'undefined') {
 
   let warned = false, pending = false, playerWarned = false;
   const scanWarnState = { noRows: false, noUris: false };
-  async function scan() {
+  const scan = serializeAsync(async () => {
     pending = false;
     try {
       const route = currentPath();
@@ -1656,28 +1696,29 @@ if (typeof window !== 'undefined') {
       checkScanWarnings(document, rows, infos, console.warn, scanWarnState);
       await fetchLiked(infos.filter(Boolean).map((i) => i.uri));
       const hourBucket = Math.floor(Date.now() / 3600000);
-      for (const row of rows) {
-        const info = rowInfo(row);
+      for (let i = 0; i < rows.length; i++) {
+        const row = rows[i];
+        const info = infos[i];
         if (!info) continue;
         const stamp = `${info.uri}|${version}|${index.size}|${mbids.size}|${streams.size}|${cfg.skipMinStarts}|${cfg.skipMinRate}|${likedCache.get(info.uri)}|${hourBucket}`;
         if (row.dataset.pmStamp === stamp) continue;
         row.dataset.pmStamp = stamp;
         jukeboxBadge(row, info);
         likedHeart(row, info);
-        const title = (row.querySelector(TITLE) || {}).textContent || info.name;
-        const artist = (row.querySelector('a[href*="/artist/"]') || {}).textContent;
-        if (title && artist) decorate(row, info, artist, title); else todo.push({ row, info });
+        const meta = rowArtistTitle(row, info);
+        if (meta) decorate(row, info, meta.artist, meta.title); else todo.push({ row, info });
       }
       if (todo.length) {
         await resolveMeta(todo.map((t) => t.info.uri));
-        todo.forEach(({ row, info }) => { const m = metaCache.get(info.uri); if (m) decorate(row, info, m.artist, m.title); });
+        decorateResolvedRows(todo, (uri) => metaCache.get(uri), rowInfo, decorate);
       }
       const filterActive = isFilterableRoute(route);
       let hiddenCount = 0;
-      for (const row of rows) {
+      for (let i = 0; i < rows.length; i++) {
+        const row = rows[i];
         let shouldHide = false;
         if (filterActive && hidePlayed) {
-          const info = rowInfo(row);
+          const info = infos[i];
           const meta = info && rowArtistTitle(row, info);
           if (meta && !isUnheard(index, meta.artist, meta.title)) shouldHide = true;
         }
@@ -1687,7 +1728,7 @@ if (typeof window !== 'undefined') {
       updateUnheardButton(filterActive, hiddenCount);
     } catch (e) { if (!warned) { warned = true; log('row decoration failed (selectors changed?)', e); } }
     try { updatePlayerBar(); } catch (e) { if (!playerWarned) { playerWarned = true; log('player bar decoration failed (selectors changed?)', e); } }
-  }
+  });
   function schedule() { if (!pending) { pending = true; setTimeout(scan, 150); } }
   new MutationObserver(schedule).observe(document.body, { childList: true, subtree: true });
   schedule();
