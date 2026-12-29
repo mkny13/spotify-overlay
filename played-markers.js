@@ -586,6 +586,33 @@ function syncMode(meta) {
   return meta.maxTs ? 'incremental' : 'full-new';
 }
 
+/**
+ * Fetch every page of scrobbles newer than meta.maxTs, then merge them and advance meta.maxTs together.
+ * Pages arrive newest first, so committing a partial run would skip (or, on retry, double count) scrobbles:
+ * if any page fails this throws with index, meta and dirty untouched.
+ */
+async function syncLastfmIncremental(index, meta, nowSec, fetchPage, dirty) {
+  const params = { from: meta.maxTs + 1, to: nowSec };
+  const first = await fetchPage({ ...params, page: 1 });
+  const total = parseInt(first['@attr']?.totalPages, 10) || 1;
+  const fetched = [first];
+  const queue = Array.from({ length: total - 1 }, (_, i) => i + 2);
+  const worker = async () => {
+    while (queue.length) {
+      const page = queue.shift();
+      try { fetched.push(await fetchPage({ ...params, page })); }
+      catch (e) { queue.length = 0; throw e; }
+    }
+  };
+  const failed = (await Promise.allSettled([1, 2, 3, 4].map(worker))).find((x) => x.status === 'rejected');
+  if (failed) throw failed.reason;
+  for (const rt of fetched) {
+    const r = mergeTracks(index, [].concat((rt && rt.track) || []));
+    r.dirty.forEach((k) => dirty.add(k));
+    meta.maxTs = Math.max(meta.maxTs, r.maxTs);
+  }
+}
+
 // ----- "In playlists…": which of my playlists contain a track (pure helpers) -----
 
 /** One playlist item ({uri, name, artists[0].name}) -> [uri, "Artist – Title", exactKey, normKey, looseKey]; null without a title. */
@@ -939,6 +966,7 @@ if (typeof module !== 'undefined') {
     skipMarkerPlan,
     readSettings,
     syncMode,
+    syncLastfmIncremental,
     lbPage,
     sourceChange,
     LB_COUNT,
@@ -1273,13 +1301,8 @@ if (typeof window !== 'undefined') {
           await runPages({ to }, totalPages, pages, dirty);
           meta.sync = null; await flush(dirty);
           toast(`Played markers: sync complete (${index.size} keys)`);
-        } else { // incremental
-          const params = { from: meta.maxTs + 1, to: Math.floor(Date.now() / 1000) };
-          const first = await lfm({ ...params, page: 1 });
-          const total = parseInt(first['@attr']?.totalPages, 10) || 1;
-          mergePage(first, dirty);
-          await flush(dirty);
-          if (total > 1) await runPages(params, total, Array.from({ length: total - 1 }, (_, i) => i + 2), dirty);
+        } else { // incremental: all or nothing, committed by the flush below
+          await syncLastfmIncremental(index, meta, Math.floor(Date.now() / 1000), lfm, dirty);
         }
       }
       meta.lastSyncedAt = Math.floor(Date.now() / 1000);

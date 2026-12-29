@@ -1,7 +1,7 @@
 process.env.TZ = 'UTC';
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const { normKey, looseKey, exactKey, parseTrack, mergeTracks, lookup, markerKind, formatTooltip, playerLabel, planJukeboxAdd, jukeboxToast, JUKEBOX_DEFAULT_ID, pagesToFetch, capMap, skipMarkerPlan, readSettings, syncMode, lbPage, sourceChange, LB_COUNT, isSourceStale, formatSyncStatus, normalizeSpotifyTrackUri, parseListenMbid, mergeMbids, resolveMbidForUri, needsIsrcResolution, mbNextSlot, parseIsrcResponse, flushDirty, sameSet, pollDue, serializeAsync, decorateResolvedRows } = require('../played-markers.js');
+const { normKey, looseKey, exactKey, parseTrack, mergeTracks, lookup, markerKind, formatTooltip, playerLabel, planJukeboxAdd, jukeboxToast, JUKEBOX_DEFAULT_ID, pagesToFetch, capMap, skipMarkerPlan, readSettings, syncMode, lbPage, sourceChange, LB_COUNT, isSourceStale, formatSyncStatus, normalizeSpotifyTrackUri, parseListenMbid, mergeMbids, resolveMbidForUri, needsIsrcResolution, mbNextSlot, parseIsrcResponse, flushDirty, sameSet, pollDue, serializeAsync, decorateResolvedRows, syncLastfmIncremental } = require('../played-markers.js');
 
 const same = (a, b) => assert.equal(normKey(...a), normKey(...b), `${a} vs ${b}`);
 const differ = (a, b) => assert.notEqual(normKey(...a), normKey(...b), `${a} vs ${b}`);
@@ -1092,4 +1092,59 @@ test('serializeAsync: prevents overlapping runs and coalesces triggers during an
   await runner();
   assert.equal(runs, 3);
   assert.equal(maxActive, 1);
+});
+
+// Last.fm incremental sync: pages are newest first, so nothing may be committed until all of them arrive.
+const lfmPage = (totalPages, ...uts) => ({
+  '@attr': { totalPages: String(totalPages) },
+  track: uts.map((t) => ({ name: `Song ${t}`, artist: { '#text': 'Artist' }, date: { uts: String(t) } })),
+});
+
+test('syncLastfmIncremental: a page-2 failure leaves maxTs and the index untouched, and a retry counts each play once', async () => {
+  const index = new Map(), dirty = new Set(), meta = { maxTs: 1000 };
+  const pages = { 1: lfmPage(3, 3000), 2: lfmPage(3, 2000), 3: lfmPage(3, 1500) };
+  let failing = true;
+  const froms = [];
+  const fetchPage = async ({ from, page }) => {
+    froms.push(from);
+    if (page === 2 && failing) throw new Error('Last.fm 500');
+    return pages[page];
+  };
+
+  await assert.rejects(syncLastfmIncremental(index, meta, 4000, fetchPage, dirty), /Last\.fm 500/);
+  assert.equal(meta.maxTs, 1000);
+  assert.equal(index.size, 0);
+  assert.equal(dirty.size, 0);
+
+  failing = false;
+  froms.length = 0;
+  await syncLastfmIncremental(index, meta, 4000, fetchPage, dirty);
+  assert.deepEqual(froms, [1001, 1001, 1001]);
+  assert.equal(meta.maxTs, 3000);
+  for (const t of [3000, 2000, 1500]) assert.equal(index.get(exactKey('Artist', `Song ${t}`)).count, 1);
+});
+
+test('syncLastfmIncremental: maxTs becomes the newest timestamp across all pages, and never goes backwards', async () => {
+  const run = async (maxTs, pages) => {
+    const index = new Map(), dirty = new Set(), meta = { maxTs };
+    const requested = [];
+    await syncLastfmIncremental(index, meta, 9999, async (p) => {
+      assert.equal(p.to, 9999);
+      requested.push(p.page);
+      return pages[p.page - 1];
+    }, dirty);
+    assert.ok(dirty.size >= pages.filter((p) => p.track.length).length);
+    return { meta, requested: requested.sort((a, b) => a - b) };
+  };
+
+  const multi = await run(1000, [2000, 5000, 3000, 1500, 1400, 1300].map((t) => lfmPage(6, t)));
+  assert.equal(multi.meta.maxTs, 5000);
+  assert.deepEqual(multi.requested, [1, 2, 3, 4, 5, 6]);
+
+  const single = await run(1000, [lfmPage(1, 1200, 1100)]);
+  assert.equal(single.meta.maxTs, 1200);
+  assert.deepEqual(single.requested, [1]);
+
+  const empty = await run(1000, [lfmPage(0)]);
+  assert.equal(empty.meta.maxTs, 1000);
 });
