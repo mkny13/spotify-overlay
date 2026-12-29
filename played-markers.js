@@ -234,7 +234,8 @@ function formatTooltip(match, nowSec, days, skipOpts = {}) {
   const base = baseTooltip(match, nowSec, days);
   const entry = asMatch(match).song;
   let extra = '';
-  if (entry && entry.disagree) extra += ` · Last.fm ${fmtDate(entry.lfmLast)}, export ${fmtDate(entry.streamLast)} (${entry.source === 'export' ? 'export' : 'Last.fm'} is later)`;
+  const srcLabel = skipOpts.sourceLabel || 'History';
+  if (entry && entry.disagree) extra += ` · ${srcLabel} ${fmtDate(entry.lfmLast)}, export ${fmtDate(entry.streamLast)} (${entry.source === 'export' ? 'export' : srcLabel} is later)`;
   if (skipOpts.skip !== false && entry && entry.starts && isUsuallySkipped(entry, skipOpts.minStarts, skipOpts.minRate)) extra += ` · ${skipText(entry)}`;
   if (match && match.matchedAs) extra += ` · matched via ${match.matchedAs === 'mbid' ? 'MBID' : match.matchedAs}`;
   return base + extra;
@@ -567,7 +568,12 @@ function lbPage(listens, edge) {
   const id = (l) => l.listened_at + '|' + (l.recording_msid || (l.track_metadata && l.track_metadata.track_name) || '');
   const seen = edge && edge.ids ? new Set(edge.ids) : new Set();
   const fresh = list.filter((l) => !(edge && l.listened_at === edge.ts && seen.has(id(l))));
-  if (!fresh.length) return { fresh, done: true, cursor: null, edge: null };
+  if (!fresh.length) {
+    if (edge && list.length >= LB_COUNT && list.every((l) => l.listened_at === edge.ts)) {
+      return { fresh, done: false, cursor: edge.ts, edge: null };
+    }
+    return { fresh, done: true, cursor: null, edge: null };
+  }
   const oldest = list[list.length - 1].listened_at;
   const ids = list.filter((l) => l.listened_at === oldest).map(id);
   if (edge && oldest === edge.ts) edge.ids.forEach((x) => { if (!ids.includes(x)) ids.push(x); });
@@ -576,7 +582,11 @@ function lbPage(listens, edge) {
 
 /** What a source/user change does to the index: 'keep', 'switch' (keep the index, continue from its newest scrobble) or 'wipe'. */
 function sourceChange(meta, source, user) {
-  if ((meta.source || 'lastfm') !== source) return 'switch';
+  if ((meta.source || 'lastfm') !== source) {
+    if (meta.sync || (meta.lbSync && meta.lbSync.full)) return 'wipe';
+    if (meta.users && meta.users[source] && meta.users[source] !== user) return 'wipe';
+    return 'switch';
+  }
   return meta.user === user ? 'keep' : 'wipe';
 }
 
@@ -1045,7 +1055,7 @@ if (typeof window !== 'undefined') {
     get jukebox() { return parsePlaylistId(LS.get(PREFIX + 'jukebox') || '') || JUKEBOX_DEFAULT_ID; },
     get skipMinStarts() { const n = parseInt(LS.get(PREFIX + 'skipMinStarts'), 10); return n > 0 ? n : DEFAULT_SKIP_MIN_STARTS; },
     get skipMinRate() { const n = parseFloat(LS.get(PREFIX + 'skipMinRate')); return n > 0 ? n : DEFAULT_SKIP_MIN_RATE; },
-    get skipOpts() { return { minStarts: this.skipMinStarts, minRate: this.skipMinRate }; },
+    get skipOpts() { return { minStarts: this.skipMinStarts, minRate: this.skipMinRate, sourceLabel: this.source === 'listenbrainz' ? 'ListenBrainz' : 'Last.fm' }; },
     get days() { const n = parseInt(LS.get(PREFIX + 'days'), 10); return n > 0 ? n : 30; },
     get staleHours() { const n = parseFloat(LS.get(PREFIX + 'staleHours')); return Number.isFinite(n) && n > 0 ? n : 3; },
     set(k, v) { LS.set(PREFIX + k, String(v)); },
@@ -1128,7 +1138,7 @@ if (typeof window !== 'undefined') {
   }
   async function wipe() {
     index.clear(); mbids.clear(); spotifyMbids.clear();
-    Object.assign(meta, { maxTs: 0, user: cfg.identity, source: cfg.source, sync: null, lbSync: null, lastSyncedAt: 0, lastSyncError: null });
+    Object.assign(meta, { maxTs: 0, user: cfg.identity, source: cfg.source, users: { [cfg.source]: cfg.identity }, sync: null, lbSync: null, lastSyncedAt: 0, lastSyncError: null });
     const tx = db.transaction(['idx', 'mbids', 'spotifyMbids', 'meta'], 'readwrite');
     tx.objectStore('idx').clear(); tx.objectStore('mbids').clear(); tx.objectStore('spotifyMbids').clear();
     tx.objectStore('meta').delete('state'); // scrobble index only: 'streamsMeta', 'streams' and 'isrcCache' stay
@@ -1276,8 +1286,12 @@ if (typeof window !== 'undefined') {
     const change = sourceChange(meta, cfg.source, cfg.identity);
     if (change === 'wipe') await wipe();
     else if (change === 'switch') { // keep what is indexed; the new source continues from its newest scrobble
-      Object.assign(meta, { source: cfg.source, user: cfg.identity, sync: null, lbSync: null });
+      const users = { ...(meta.users || {}), [cfg.source]: cfg.identity };
+      if (meta.maxTs && meta.user) users[meta.source || 'lastfm'] = meta.user;
+      Object.assign(meta, { source: cfg.source, user: cfg.identity, users, sync: null, lbSync: null });
       await flush(new Set());
+    } else {
+      meta.users = { ...(meta.users || {}), [cfg.source]: cfg.identity };
     }
     syncing = true;
     const dirty = new Set(), dirtyMbids = new Set(), dirtySpotifyMbids = new Set();
@@ -1538,7 +1552,7 @@ if (typeof window !== 'undefined') {
     if (!kind) { if (dot) removeWithTip(dot); return; }
     if (!dot) { dot = document.createElement('span'); cell.prepend(dot); }
     dot.className = 'pm-dot pm-' + kind;
-    setTip(dot, formatTooltip(match, nowSec, cfg.days, { ...cfg.skipOpts, skip: false }));
+    setTip(dot, formatTooltip(match, nowSec, cfg.days, { ...cfg.skipOpts, skip: false, sourceLabel: cfg.source === 'listenbrainz' ? 'ListenBrainz' : 'Last.fm' }));
   }
   function setTip(el, text) { // Spicetify.Tippy when available, native title otherwise
     if (typeof Spicetify.Tippy === 'function') {
