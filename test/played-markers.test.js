@@ -1,7 +1,7 @@
 process.env.TZ = 'UTC';
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const { normKey, looseKey, exactKey, parseTrack, mergeTracks, lookup, markerKind, formatTooltip, playerLabel, planJukeboxAdd, jukeboxToast, JUKEBOX_DEFAULT_ID, pagesToFetch, capMap, skipMarkerPlan, readSettings, syncMode, lbPage, sourceChange, LB_COUNT, isSourceStale, formatSyncStatus, normalizeSpotifyTrackUri, parseListenMbid, mergeMbids, resolveMbidForUri, needsIsrcResolution, mbNextSlot, parseIsrcResponse, flushDirty, sameSet, pollDue, serializeAsync, decorateResolvedRows, syncLastfmIncremental } = require('../played-markers.js');
+const { normKey, looseKey, exactKey, parseTrack, mergeTracks, lookup, markerKind, formatTooltip, playerLabel, planJukeboxAdd, jukeboxToast, JUKEBOX_DEFAULT_ID, pagesToFetch, capMap, skipMarkerPlan, readSettings, syncMode, lbPage, sourceChange, LB_COUNT, isSourceStale, formatSyncStatus, normalizeSpotifyTrackUri, parseListenMbid, mergeMbids, resolveMbidForUri, needsIsrcResolution, mbNextSlot, parseIsrcResponse, flushDirty, sameSet, pollDue, serializeAsync, decorateResolvedRows, syncLastfmIncremental, parsePlaylistContents, planJukeboxRefresh, runWithKeyLock } = require('../played-markers.js');
 
 const same = (a, b) => assert.equal(normKey(...a), normKey(...b), `${a} vs ${b}`);
 const differ = (a, b) => assert.notEqual(normKey(...a), normKey(...b), `${a} vs ${b}`);
@@ -1147,4 +1147,65 @@ test('syncLastfmIncremental: maxTs becomes the newest timestamp across all pages
 
   const empty = await run(1000, [lfmPage(0)]);
   assert.equal(empty.meta.maxTs, 1000);
+});
+
+test('parsePlaylistContents returns items array and throws on null or missing items', () => {
+  const items = [{ uri: 'spotify:track:1' }];
+  assert.equal(parsePlaylistContents({ items }), items);
+  assert.deepEqual(parsePlaylistContents({ items: [] }), []);
+  assert.throws(() => parsePlaylistContents(null), /items/);
+  assert.throws(() => parsePlaylistContents(undefined), /items/);
+  assert.throws(() => parsePlaylistContents({}), /items/);
+  assert.throws(() => parsePlaylistContents({ items: null }), /items/);
+  assert.throws(() => parsePlaylistContents({ items: 'bad' }), /items/);
+});
+
+test('planJukeboxRefresh resets jukeboxLoaded when playlist ID changes', () => {
+  assert.deepEqual(planJukeboxRefresh('pl1', true, 'pl1'), { jukeboxLoaded: true, needsRefresh: false });
+  assert.deepEqual(planJukeboxRefresh('pl1', false, 'pl1'), { jukeboxLoaded: false, needsRefresh: true });
+  assert.deepEqual(planJukeboxRefresh('pl1', true, 'pl2'), { jukeboxLoaded: false, needsRefresh: true });
+  assert.deepEqual(planJukeboxRefresh(null, false, 'pl1'), { jukeboxLoaded: false, needsRefresh: true });
+});
+
+test('runWithKeyLock ignores concurrent calls for the same key, allows different keys, and cleans up on error', async () => {
+  const inFlight = new Set();
+  let releaseFirst;
+  let calls = 0;
+
+  const p1 = runWithKeyLock(inFlight, 'uri:1', async () => {
+    calls++;
+    await new Promise((r) => { releaseFirst = r; });
+  });
+  assert.equal(inFlight.has('uri:1'), true);
+
+  // Concurrent call for same key is ignored
+  const skipped = await runWithKeyLock(inFlight, 'uri:1', async () => {
+    calls++;
+  });
+  assert.equal(skipped, false);
+  assert.equal(calls, 1);
+
+  // Falsy key is ignored
+  assert.equal(await runWithKeyLock(inFlight, '', async () => { calls++; }), false);
+  assert.equal(await runWithKeyLock(inFlight, null, async () => { calls++; }), false);
+  assert.equal(calls, 1);
+
+  // Different key runs concurrently
+  const otherRan = await runWithKeyLock(inFlight, 'uri:2', async () => {
+    calls++;
+  });
+  assert.equal(otherRan, true);
+  assert.equal(calls, 2);
+  assert.equal(inFlight.has('uri:2'), false);
+
+  releaseFirst();
+  assert.equal(await p1, true);
+  assert.equal(inFlight.has('uri:1'), false);
+
+  // Error still releases lock
+  await assert.rejects(
+    runWithKeyLock(inFlight, 'uri:1', async () => { throw new Error('boom'); }),
+    /boom/
+  );
+  assert.equal(inFlight.has('uri:1'), false);
 });

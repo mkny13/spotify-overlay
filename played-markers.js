@@ -949,8 +949,43 @@ function decorateResolvedRows(todo, getMeta, getRowInfo, decorateFn) {
   }
 }
 
+/** Validate PlaylistAPI.getContents(uri) response and return its items array. */
+function parsePlaylistContents(c) {
+  if (!c || !Array.isArray(c.items)) {
+    throw new Error('PlaylistAPI.getContents: missing items');
+  }
+  return c.items;
+}
+
+/**
+ * Reset jukeboxLoaded when the configured playlist ID changes,
+ * and report whether a refresh is needed before writing.
+ */
+function planJukeboxRefresh(jukeboxId, jukeboxLoaded, nextId) {
+  const loaded = jukeboxId === nextId ? Boolean(jukeboxLoaded) : false;
+  return { jukeboxLoaded: loaded, needsRefresh: !loaded };
+}
+
+/**
+ * Run `fn()` only if `key` is truthy and not already in `inFlight`.
+ * Adds `key` before awaiting `fn()` and removes it in `finally`.
+ */
+async function runWithKeyLock(inFlight, key, fn) {
+  if (!key || inFlight.has(key)) return false;
+  inFlight.add(key);
+  try {
+    await fn();
+    return true;
+  } finally {
+    inFlight.delete(key);
+  }
+}
+
 if (typeof module !== 'undefined') {
   module.exports = {
+    parsePlaylistContents,
+    planJukeboxRefresh,
+    runWithKeyLock,
     parseTracksResponse,
     base62ToHex,
     trackFromSpclient,
@@ -1467,7 +1502,7 @@ if (typeof window !== 'undefined') {
     return promise;
   }
   // ----- Mental Jukebox: playlist membership cache, context-menu add, row badge -----
-  let jukeboxSet = new Set(), jukeboxId = null, jukeboxLoaded = false, jukeboxRefreshing = false, lastJukeboxRefresh = 0;
+  let jukeboxSet = new Set(), jukeboxId = null, jukeboxLoaded = false, jukeboxRefreshing = false, jukeboxAdding = false, lastJukeboxRefresh = 0;
   const jukeboxUri = () => 'spotify:playlist:' + cfg.jukebox;
   async function refreshJukebox() {
     if (jukeboxRefreshing) return; // interval/manual/visibility triggers are idempotent; skip duplicate in-flight fetches
@@ -1475,7 +1510,7 @@ if (typeof window !== 'undefined') {
     const id = cfg.jukebox;
     try {
       const c = await Spicetify.Platform.PlaylistAPI.getContents(jukeboxUri());
-      const nextSet = new Set((c.items || []).map((i) => i.uri).filter(Boolean));
+      const nextSet = new Set(parsePlaylistContents(c).map((i) => i.uri).filter(Boolean));
       const changed = !sameSet(jukeboxSet, nextSet);
       jukeboxSet = nextSet;
       jukeboxId = id; jukeboxLoaded = true; lastJukeboxRefresh = Date.now();
@@ -1484,8 +1519,12 @@ if (typeof window !== 'undefined') {
     finally { jukeboxRefreshing = false; }
   }
   async function addToJukebox(uris) {
+    if (jukeboxAdding) return;
+    jukeboxAdding = true;
     try {
-      if (!jukeboxLoaded || jukeboxId !== cfg.jukebox) await refreshJukebox();
+      const state = planJukeboxRefresh(jukeboxId, jukeboxLoaded, cfg.jukebox);
+      jukeboxLoaded = state.jukeboxLoaded;
+      if (state.needsRefresh) await refreshJukebox();
       if (!jukeboxLoaded) return toast('Mental Jukebox: could not read the playlist', true);
       const plan = planJukeboxAdd(uris, jukeboxSet);
       if (plan.toAdd.length) {
@@ -1494,6 +1533,7 @@ if (typeof window !== 'undefined') {
       }
       toast(jukeboxToast(plan));
     } catch (e) { log('jukebox add failed', e); toast('Mental Jukebox: add failed (' + (e && e.message || e) + ')', true); }
+    finally { jukeboxAdding = false; }
   }
   if (Spicetify.ContextMenu && Spicetify.ContextMenu.Item) {
     new Spicetify.ContextMenu.Item('Add to Mental Jukebox', (uris) => addToJukebox(uris), (uris) => (uris || []).some((u) => typeof u === 'string' && u.startsWith('spotify:track:')), undefined, false).register();
@@ -1633,17 +1673,20 @@ if (typeof window !== 'undefined') {
     const label = likedLabel(liked);
     btn.setAttribute('aria-label', label); btn.title = label;
   }
+  const likedInFlight = new Set();
   async function onHeartClick(uri, btn) {
-    const t = toggleLiked(likedCache, uri);
-    renderHeart(btn, t.next);
-    try {
-      if (t.next) await LIB.add({ uris: [uri] }); else await LIB.remove({ uris: [uri] });
-      toast(t.next ? 'Added to Liked Songs' : 'Removed from Liked Songs');
-    } catch (e) {
-      log('liked toggle failed', e); t.rollback(); renderHeart(btn, !t.next);
-      toast('Could not update Liked Songs (' + (e && e.message || e) + ')', true);
-    }
-    version++; schedule();
+    await runWithKeyLock(likedInFlight, uri, async () => {
+      const t = toggleLiked(likedCache, uri);
+      renderHeart(btn, t.next);
+      try {
+        if (t.next) await LIB.add({ uris: [uri] }); else await LIB.remove({ uris: [uri] });
+        toast(t.next ? 'Added to Liked Songs' : 'Removed from Liked Songs');
+      } catch (e) {
+        log('liked toggle failed', e); t.rollback(); renderHeart(btn, !t.next);
+        toast('Could not update Liked Songs (' + (e && e.message || e) + ')', true);
+      }
+      version++; schedule();
+    });
   }
   function likedHeart(row, info) {
     let btn = row.querySelector('.pm-heart');
@@ -1894,7 +1937,7 @@ if (typeof window !== 'undefined') {
   async function loadContainerTracks(uri) {
     if (isPlaylistUri(uri)) {
       const c = await Spicetify.Platform.PlaylistAPI.getContents(uri);
-      return ((c && c.items) || []).map(toCopyTrack);
+      return parsePlaylistContents(c).map(toCopyTrack);
     }
     const id = uri.split(':').pop();
     if (webApiUp()) {
@@ -1920,9 +1963,11 @@ if (typeof window !== 'undefined') {
     }
     return tracks;
   }
+  let queueingUnheard = false;
   async function queueUnheard(uris) {
     const uri = uris && uris[0];
-    if (!uri) return;
+    if (!uri || queueingUnheard) return;
+    queueingUnheard = true;
     try {
       const tracks = await loadContainerTracks(uri);
       const plan = selectUnheard(tracks, index);
@@ -1943,6 +1988,8 @@ if (typeof window !== 'undefined') {
     } catch (e) {
       log('queue unheard failed', e);
       toast('Played markers: could not queue unheard tracks (' + (e && e.message || e) + ')', true);
+    } finally {
+      queueingUnheard = false;
     }
   }
   if (Spicetify.ContextMenu && Spicetify.ContextMenu.Item) {
