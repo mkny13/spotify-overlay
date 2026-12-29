@@ -1,7 +1,7 @@
 process.env.TZ = 'UTC';
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const { normKey, looseKey, exactKey, parseTrack, mergeTracks, lookup, markerKind, formatTooltip, playerLabel, planJukeboxAdd, jukeboxToast, JUKEBOX_DEFAULT_ID, pagesToFetch, capMap, skipMarkerPlan, readSettings, syncMode, lbPage, sourceChange, LB_COUNT, isSourceStale, formatSyncStatus, normalizeSpotifyTrackUri, parseListenMbid, mergeMbids, resolveMbidForUri, needsIsrcResolution, mbNextSlot, parseIsrcResponse } = require('../played-markers.js');
+const { normKey, looseKey, exactKey, parseTrack, mergeTracks, lookup, markerKind, formatTooltip, playerLabel, planJukeboxAdd, jukeboxToast, JUKEBOX_DEFAULT_ID, pagesToFetch, capMap, skipMarkerPlan, readSettings, syncMode, lbPage, sourceChange, LB_COUNT, isSourceStale, formatSyncStatus, normalizeSpotifyTrackUri, parseListenMbid, mergeMbids, resolveMbidForUri, needsIsrcResolution, mbNextSlot, parseIsrcResponse, flushDirty } = require('../played-markers.js');
 
 const same = (a, b) => assert.equal(normKey(...a), normKey(...b), `${a} vs ${b}`);
 const differ = (a, b) => assert.notEqual(normKey(...a), normKey(...b), `${a} vs ${b}`);
@@ -925,4 +925,70 @@ test('mbNextSlot enforces >= 1050ms spacing and parseIsrcResponse handles hits, 
   assert.deepEqual(parseIsrcResponse(500, {}), { ok: false, mbid: null, retryable: true });
   assert.deepEqual(parseIsrcResponse(503, {}), { ok: false, mbid: null, retryable: true });
   assert.deepEqual(parseIsrcResponse(400, {}), { ok: false, mbid: null, retryable: false });
+});
+
+// ----- flushDirty -----
+
+test('flushDirty: key added during a pending write stays pending and is written by the next call', async () => {
+  const dirty = new Set(['a']);
+  const written = [];
+  let release;
+  const p = flushDirty([dirty], async ([keys]) => {
+    written.push(keys);
+    await new Promise((r) => { release = r; });
+  });
+  assert.deepEqual([...dirty], [], 'set should be cleared before awaiting write');
+  dirty.add('b');
+  release();
+  await p;
+
+  assert.deepEqual([...dirty], ['b']);
+  await flushDirty([dirty], async ([keys]) => { written.push(keys); });
+  assert.deepEqual(written, [['a'], ['b']]);
+  assert.deepEqual([...dirty], []);
+});
+
+test('flushDirty: key already being written and changed again during that write stays pending', async () => {
+  const dirty = new Set(['a']);
+  const written = [];
+  let release;
+  const p = flushDirty([dirty], async ([keys]) => {
+    written.push(keys);
+    await new Promise((r) => { release = r; });
+  });
+  dirty.add('a');
+  release();
+  await p;
+
+  assert.deepEqual([...dirty], ['a']);
+  await flushDirty([dirty], async ([keys]) => { written.push(keys); });
+  assert.deepEqual(written, [['a'], ['a']]);
+  assert.deepEqual([...dirty], []);
+});
+
+test('flushDirty: rejected write restores original keys alongside keys added meanwhile and rethrows', async () => {
+  const s1 = new Set(['a', 'b']);
+  const s2 = new Set(['x']);
+  let releaseReject;
+  const boom = new Error('tx aborted');
+  const p = flushDirty([s1, s2], async () => {
+    await new Promise((_, rej) => { releaseReject = () => rej(boom); });
+  });
+  s1.add('c');
+  s2.add('y');
+  releaseReject();
+
+  await assert.rejects(p, (err) => err === boom);
+  assert.deepEqual([...s1].sort(), ['a', 'b', 'c']);
+  assert.deepEqual([...s2].sort(), ['x', 'y']);
+});
+
+test('flushDirty: null sets are accepted and yield empty arrays', async () => {
+  const s1 = new Set(['k1']);
+  let received;
+  await flushDirty([s1, null, undefined], async (keyArrays) => {
+    received = keyArrays;
+  });
+  assert.deepEqual(received, [['k1'], [], []]);
+  assert.deepEqual([...s1], []);
 });
