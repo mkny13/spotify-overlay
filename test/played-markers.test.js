@@ -915,14 +915,50 @@ test('resolveMbidForUri and needsIsrcResolution check spotifyMbids, metaCache, i
   assert.equal(resolveMbidForUri('spotify:track:1111111111111111111111', { spotifyMbids, metaCache, isrcCache }), MBID_2);
   assert.equal(resolveMbidForUri('spotify:track:2222222222222222222222', { spotifyMbids, metaCache, isrcCache }), null);
 
-  assert.equal(needsIsrcResolution(SP_URI_1, { mbidsSize: 1, spotifyMbids, metaCache, isrcCache, inFlight }), false);
-  assert.equal(needsIsrcResolution('spotify:track:1111111111111111111111', { mbidsSize: 1, spotifyMbids, metaCache, isrcCache, inFlight }), false);
-  assert.equal(needsIsrcResolution('spotify:track:2222222222222222222222', { mbidsSize: 1, spotifyMbids, metaCache, isrcCache, inFlight }), false);
-  assert.equal(needsIsrcResolution('spotify:track:3333333333333333333333', { mbidsSize: 1, spotifyMbids, metaCache, isrcCache, inFlight }), false);
-  assert.equal(needsIsrcResolution('spotify:track:4444444444444444444444', { mbidsSize: 1, spotifyMbids, metaCache, isrcCache, inFlight }), false);
-  assert.equal(needsIsrcResolution('spotify:track:5555555555555555555555', { mbidsSize: 0, spotifyMbids, metaCache, isrcCache, inFlight }), false);
-  assert.equal(needsIsrcResolution('spotify:track:5555555555555555555555', { mbidsSize: 1, spotifyMbids, metaCache, isrcCache, inFlight }), true);
-  assert.equal(needsIsrcResolution('spotify:local:foo', { mbidsSize: 1, spotifyMbids, metaCache, isrcCache, inFlight }), false);
+  assert.equal(needsIsrcResolution(SP_URI_1, { mbidsSize: 1, spotifyMbids, metaCache, isrcCache, inFlight, nowSec: 1700000100 }), false);
+  assert.equal(needsIsrcResolution('spotify:track:1111111111111111111111', { mbidsSize: 1, spotifyMbids, metaCache, isrcCache, inFlight, nowSec: 1700000100 }), false);
+  assert.equal(needsIsrcResolution('spotify:track:2222222222222222222222', { mbidsSize: 1, spotifyMbids, metaCache, isrcCache, inFlight, nowSec: 1700000100 }), false);
+  assert.equal(needsIsrcResolution('spotify:track:3333333333333333333333', { mbidsSize: 1, spotifyMbids, metaCache, isrcCache, inFlight, nowSec: 1700000100 }), false);
+  assert.equal(needsIsrcResolution('spotify:track:4444444444444444444444', { mbidsSize: 1, spotifyMbids, metaCache, isrcCache, inFlight, nowSec: 1700000100 }), false);
+  assert.equal(needsIsrcResolution('spotify:track:5555555555555555555555', { mbidsSize: 0, spotifyMbids, metaCache, isrcCache, inFlight, nowSec: 1700000100 }), false);
+  assert.equal(needsIsrcResolution('spotify:track:5555555555555555555555', { mbidsSize: 1, spotifyMbids, metaCache, isrcCache, inFlight, nowSec: 1700000100 }), true);
+  assert.equal(needsIsrcResolution('spotify:local:foo', { mbidsSize: 1, spotifyMbids, metaCache, isrcCache, inFlight, nowSec: 1700000100 }), false);
+});
+
+test('needsIsrcResolution expires negative isrcCache entries after 30 days while keeping positive entries', () => {
+  const TTL = 30 * 86400;
+  const baseTs = 1700000000;
+  const metaCache = new Map([
+    ['spotify:track:1111111111111111111111', { artist: 'A', title: 'Pos', isrc: 'USRCPOS00001' }],
+    ['spotify:track:2222222222222222222222', { artist: 'A', title: 'Neg', isrc: 'USRCNEG00002' }],
+  ]);
+  const isrcCache = new Map([
+    ['USRCPOS00001', { mbid: MBID_1, ts: baseTs }],
+    ['USRCNEG00002', { mbid: null, ts: baseTs }],
+  ]);
+
+  // Fresh negative entry (< 30 days): does not need resolution
+  assert.equal(
+    needsIsrcResolution('spotify:track:2222222222222222222222', { mbidsSize: 1, metaCache, isrcCache, nowSec: baseTs + TTL - 1 }),
+    false
+  );
+  // Expired negative entry (at and past 30 days): needs resolution
+  assert.equal(
+    needsIsrcResolution('spotify:track:2222222222222222222222', { mbidsSize: 1, metaCache, isrcCache, nowSec: baseTs + TTL }),
+    true
+  );
+  assert.equal(
+    needsIsrcResolution('spotify:track:2222222222222222222222', { mbidsSize: 1, metaCache, isrcCache, nowSec: baseTs + TTL + 86400 }),
+    true
+  );
+  // Positive entry never expires
+  assert.equal(
+    needsIsrcResolution('spotify:track:1111111111111111111111', { mbidsSize: 1, metaCache, isrcCache, nowSec: baseTs + TTL * 10 }),
+    false
+  );
+  // resolveMbidForUri still returns null for negative entries and MBID for positive entries
+  assert.equal(resolveMbidForUri('spotify:track:2222222222222222222222', { metaCache, isrcCache }), null);
+  assert.equal(resolveMbidForUri('spotify:track:1111111111111111111111', { metaCache, isrcCache }), MBID_1);
 });
 
 test('mbNextSlot enforces >= 1050ms spacing and parseIsrcResponse handles hits, misses, and retries', () => {
