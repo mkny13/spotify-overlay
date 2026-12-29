@@ -852,6 +852,21 @@ function albumTracksFromGraphQL(r) {
   return { tracks, total: typeof list.totalCount === 'number' ? list.totalCount : tracks.length };
 }
 
+/** Snapshot keys from each Set, clear the Sets before awaiting write, and restore keys on failure. */
+async function flushDirty(sets, write) {
+  const keyArrays = sets.map((s) => (s ? [...s] : []));
+  for (const s of sets) if (s) s.clear();
+  try {
+    return await write(keyArrays);
+  } catch (err) {
+    sets.forEach((s, i) => {
+      if (!s) return;
+      for (const k of keyArrays[i]) s.add(k);
+    });
+    throw err;
+  }
+}
+
 if (typeof module !== 'undefined') {
   module.exports = {
     parseTracksResponse,
@@ -920,6 +935,7 @@ if (typeof module !== 'undefined') {
     isUnheard,
     selectUnheard,
     unheardButtonLabel,
+    flushDirty,
   };
 }
 
@@ -1007,22 +1023,21 @@ if (typeof window !== 'undefined') {
     streamsMeta = sm || null;
   }
   async function flush(dirty, dirtyMbids = null, dirtySpotifyMbids = null) {
-    const snap = [...dirty].map((k) => [k, { ...index.get(k) }]);
-    const mbidSnap = dirtyMbids ? [...dirtyMbids].map((k) => [k, { ...mbids.get(k) }]) : [];
-    const spSnap = dirtySpotifyMbids ? [...dirtySpotifyMbids].map((k) => [k, spotifyMbids.get(k)]) : [];
-    const state = JSON.parse(JSON.stringify(meta)); // keys + progress commit in one transaction
-    const stores = ['idx', 'meta'];
-    if (mbidSnap.length) stores.push('mbids');
-    if (spSnap.length) stores.push('spotifyMbids');
-    const tx = db.transaction(stores, 'readwrite');
-    snap.forEach(([k, v]) => tx.objectStore('idx').put(v, k));
-    mbidSnap.forEach(([k, v]) => tx.objectStore('mbids').put(v, k));
-    spSnap.forEach(([k, v]) => tx.objectStore('spotifyMbids').put(v, k));
-    tx.objectStore('meta').put(state, 'state');
-    await done(tx);
-    dirty.clear();
-    if (dirtyMbids) dirtyMbids.clear();
-    if (dirtySpotifyMbids) dirtySpotifyMbids.clear();
+    await flushDirty([dirty, dirtyMbids, dirtySpotifyMbids], ([keys, mbidKeys, spKeys]) => {
+      const snap = keys.map((k) => [k, { ...index.get(k) }]);
+      const mbidSnap = mbidKeys.map((k) => [k, { ...mbids.get(k) }]);
+      const spSnap = spKeys.map((k) => [k, spotifyMbids.get(k)]);
+      const state = JSON.parse(JSON.stringify(meta)); // keys + progress commit in one transaction
+      const stores = ['idx', 'meta'];
+      if (mbidSnap.length) stores.push('mbids');
+      if (spSnap.length) stores.push('spotifyMbids');
+      const tx = db.transaction(stores, 'readwrite');
+      snap.forEach(([k, v]) => tx.objectStore('idx').put(v, k));
+      mbidSnap.forEach(([k, v]) => tx.objectStore('mbids').put(v, k));
+      spSnap.forEach(([k, v]) => tx.objectStore('spotifyMbids').put(v, k));
+      tx.objectStore('meta').put(state, 'state');
+      return done(tx);
+    });
   }
   async function wipe() {
     index.clear(); mbids.clear(); spotifyMbids.clear();
