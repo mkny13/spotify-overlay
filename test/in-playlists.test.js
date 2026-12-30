@@ -53,7 +53,7 @@ test('findInPlaylists: without artist/title, a URI found in a playlist still mat
   assert.deepEqual(r.other, []);
 });
 
-const { playlistEntryFor, parsePlaylistPage, rootlistPlaylists, trackFromGraphQL } = require('../played-markers.js');
+const { playlistEntryFor, parsePlaylistPage, rootlistPlaylists, trackFromGraphQL, createPlaylistRefreshCoordinator } = require('../played-markers.js');
 
 test('planPlaylistRefresh: without a snapshot, reuse copies read within maxAgeSec', () => {
   const cached = new Map([['p1', { snapshot: '', readAt: 1000 }], ['p2', { snapshot: '', readAt: 100 }]]);
@@ -133,4 +133,107 @@ test('planPlaylistRefresh: a copy in an older format is re-read', () => {
   const cached = new Map([['old', { snapshot: 's', readAt: 1000 }], ['cur', { v: 2, snapshot: 's', readAt: 1000 }]]);
   const listed = [{ uri: 'old', snapshot: 's' }, { uri: 'cur', snapshot: 's' }];
   assert.deepEqual(planPlaylistRefresh(listed, cached, { format: 2 }), { fetch: ['old'], reuse: ['cur'], gone: [] });
+});
+
+function deferred() {
+  let resolve, reject;
+  const promise = new Promise((res, rej) => { resolve = res; reject = rej; });
+  return { promise, resolve, reject };
+}
+
+test('createPlaylistRefreshCoordinator: concurrent non-forced calls share one run', async () => {
+  const calls = [];
+  const d = deferred();
+  const refresh = createPlaylistRefreshCoordinator((opts) => {
+    calls.push(opts);
+    return d.promise;
+  });
+
+  const p1 = refresh();
+  const p2 = refresh({ force: false });
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].force, false);
+
+  d.resolve({ total: 5, read: 1, failed: [] });
+  const [r1, r2] = await Promise.all([p1, p2]);
+  assert.deepEqual(r1, { total: 5, read: 1, failed: [] });
+  assert.strictEqual(r1, r2);
+});
+
+test('createPlaylistRefreshCoordinator: concurrent forced calls share one run, and non-forced shares forced', async () => {
+  const calls = [];
+  const d = deferred();
+  const refresh = createPlaylistRefreshCoordinator((opts) => {
+    calls.push(opts);
+    return d.promise;
+  });
+
+  const p1 = refresh({ force: true });
+  const p2 = refresh({ force: true });
+  const p3 = refresh({ force: false });
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].force, true);
+
+  d.resolve({ total: 5, read: 5, failed: [] });
+  const [r1, r2, r3] = await Promise.all([p1, p2, p3]);
+  assert.deepEqual(r1, { total: 5, read: 5, failed: [] });
+  assert.strictEqual(r1, r2);
+  assert.strictEqual(r1, r3);
+});
+
+test('createPlaylistRefreshCoordinator: force: true during non-forced refresh awaits it and starts one fresh forced run', async () => {
+  const calls = [];
+  const d1 = deferred();
+  const d2 = deferred();
+  const refresh = createPlaylistRefreshCoordinator((opts) => {
+    calls.push(opts);
+    return calls.length === 1 ? d1.promise : d2.promise;
+  });
+
+  const bg = refresh();
+  const f1 = refresh({ force: true, onStatus: () => {} });
+  const f2 = refresh({ force: true });
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].force, false);
+
+  let forcedSettled = false;
+  f1.then(() => { forcedSettled = true; });
+  await Promise.resolve();
+  assert.equal(forcedSettled, false);
+
+  d1.resolve({ total: 5, read: 0, failed: [] });
+  const bgRes = await bg;
+  assert.deepEqual(bgRes, { total: 5, read: 0, failed: [] });
+
+  await Promise.resolve();
+  assert.equal(calls.length, 2);
+  assert.equal(calls[1].force, true);
+
+  d2.resolve({ total: 5, read: 5, failed: [] });
+  const [r1, r2] = await Promise.all([f1, f2]);
+  assert.deepEqual(r1, { total: 5, read: 5, failed: [] });
+  assert.strictEqual(r1, r2);
+});
+
+test('createPlaylistRefreshCoordinator: force: true still runs after an active non-forced refresh rejects', async () => {
+  const calls = [];
+  const d1 = deferred();
+  const d2 = deferred();
+  const refresh = createPlaylistRefreshCoordinator((opts) => {
+    calls.push(opts);
+    return calls.length === 1 ? d1.promise : d2.promise;
+  });
+
+  const bg = refresh();
+  const forced = refresh({ force: true });
+  assert.equal(calls.length, 1);
+
+  d1.reject(new Error('listing failed'));
+  await assert.rejects(bg, /listing failed/);
+
+  assert.equal(calls.length, 2);
+  assert.equal(calls[1].force, true);
+
+  d2.resolve({ total: 3, read: 3, failed: [] });
+  assert.deepEqual(await forced, { total: 3, read: 3, failed: [] });
 });
