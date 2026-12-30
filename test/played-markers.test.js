@@ -1,7 +1,7 @@
 process.env.TZ = 'UTC';
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const { normKey, looseKey, exactKey, parseTrack, mergeTracks, lookup, markerKind, formatTooltip, playerLabel, planJukeboxAdd, jukeboxToast, JUKEBOX_DEFAULT_ID, pagesToFetch, capMap, skipMarkerPlan, readSettings, syncMode, lbPage, sourceChange, LB_COUNT, isSourceStale, formatSyncStatus, normalizeSpotifyTrackUri, parseListenMbid, mergeMbids, resolveMbidForUri, needsIsrcResolution, mbNextSlot, parseIsrcResponse, flushDirty, sameSet, pollDue, serializeAsync, decorateResolvedRows, syncLastfmIncremental, parsePlaylistContents, planJukeboxRefresh, runWithKeyLock } = require('../played-markers.js');
+const { normKey, looseKey, exactKey, parseTrack, mergeTracks, lookup, resolveMatch, markerKind, formatTooltip, playerLabel, planJukeboxAdd, jukeboxToast, JUKEBOX_DEFAULT_ID, pagesToFetch, capMap, skipMarkerPlan, readSettings, syncMode, lbPage, sourceChange, LB_COUNT, isSourceStale, formatSyncStatus, normalizeSpotifyTrackUri, parseListenMbid, mergeMbids, resolveMbidForUri, needsIsrcResolution, mbNextSlot, parseIsrcResponse, flushDirty, sameSet, pollDue, serializeAsync, decorateResolvedRows, syncLastfmIncremental, parsePlaylistContents, planJukeboxRefresh, runWithKeyLock } = require('../played-markers.js');
 
 const same = (a, b) => assert.equal(normKey(...a), normKey(...b), `${a} vs ${b}`);
 const differ = (a, b) => assert.notEqual(normKey(...a), normKey(...b), `${a} vs ${b}`);
@@ -999,6 +999,63 @@ test('needsIsrcResolution expires negative isrcCache entries after 30 days while
   // resolveMbidForUri still returns null for negative entries and MBID for positive entries
   assert.equal(resolveMbidForUri('spotify:track:2222222222222222222222', { metaCache, isrcCache }), null);
   assert.equal(resolveMbidForUri('spotify:track:1111111111111111111111', { metaCache, isrcCache }), MBID_1);
+});
+
+test('resolveMatch combines title-key lookup, cached MBID fallback, and streams export', () => {
+  const now = 1_700_000_000;
+  const idx = new Map();
+  mergeTracks(idx, [
+    { artist: { '#text': 'Phish' }, name: 'Waiting', date: { uts: String(now - 10 * 86400) } },
+  ], now);
+  const mbids = new Map([
+    [MBID_1, { last: now - 2 * 86400, count: 1, recent: [now - 2 * 86400] }],
+    [MBID_2, { last: now - 5 * 86400, count: 3, recent: [now - 5 * 86400] }],
+  ]);
+  const spotifyMbids = new Map([[SP_URI_1, MBID_1]]);
+  const isrcUri = 'spotify:track:1111111111111111111111';
+  const streamOnlyUri = 'spotify:track:2222222222222222222222';
+  const metaCache = new Map([[isrcUri, { artist: 'Phish', title: "Waitin'", isrc: 'USRC11111111' }]]);
+  const isrcCache = new Map([['USRC11111111', { mbid: MBID_2, ts: now }]]);
+  const streams = new Map([[streamOnlyUri, { starts: 2, plays: 2, skips: 0, msPlayed: 120000, last: now - 86400 }]]);
+  const opts = { mbids, spotifyMbids, metaCache, isrcCache, streams };
+
+  // MBID-only via spotifyMbids
+  const m1 = resolveMatch(idx, 'Phish', "Waitin'", { ...opts, uri: SP_URI_1 });
+  assert.equal(m1.matchedAs, 'mbid');
+  assert.equal(m1.song.count, 1);
+
+  // MBID-only via metaCache + isrcCache
+  const m2 = resolveMatch(idx, 'Phish', "Waitin'", { ...opts, uri: isrcUri });
+  assert.equal(m2.matchedAs, 'mbid');
+  assert.equal(m2.song.last, now - 5 * 86400);
+
+  // streams-only
+  const m3 = resolveMatch(idx, 'Other', 'Unscrobbled', { ...opts, uri: streamOnlyUri });
+  assert.equal(m3.song.last, now - 86400);
+  assert.equal(m3.song.source, 'export');
+
+  // Title-key match keeps priority over MBID fallback
+  const m4 = resolveMatch(idx, 'Phish', 'Waiting', { ...opts, uri: SP_URI_1 });
+  assert.equal(m4.matchedAs, undefined);
+  assert.equal(m4.song.count, 1);
+
+  // Missing/null opts falls back to plain title lookup
+  assert.deepEqual(resolveMatch(idx, 'Phish', "Waitin'", null), { recording: null, song: null });
+
+  // Track with old streams export play (900d) and newer MBID listen (1d) not yet in isrcCache:
+  // without streams, resolveMatch has no song match so ISRC resolution can still be queued;
+  // once isrcCache resolves the MBID, markerKind flips from 'old' to 'recent'.
+  const staleUri = 'spotify:track:3333333333333333333333';
+  const staleMbid = 'cccccccc-cccc-cccc-cccc-cccccccccccc';
+  mbids.set(staleMbid, { last: now - 86400, count: 1, recent: [now - 86400] });
+  streams.set(staleUri, { starts: 1, plays: 1, skips: 0, msPlayed: 120000, last: now - 900 * 86400 });
+  metaCache.set(staleUri, { artist: 'Other', title: 'Live Cut', isrc: 'USRC33333333' });
+  const withoutStreams = resolveMatch(idx, 'Other', 'Live Cut', { uri: staleUri, mbids, spotifyMbids, metaCache, isrcCache });
+  assert.equal(withoutStreams.song, null);
+  assert.equal(needsIsrcResolution(staleUri, { mbidsSize: mbids.size, spotifyMbids, metaCache, isrcCache }), true);
+  assert.equal(markerKind(resolveMatch(idx, 'Other', 'Live Cut', { ...opts, uri: staleUri }), now, 30), 'old');
+  isrcCache.set('USRC33333333', { mbid: staleMbid, ts: now });
+  assert.equal(markerKind(resolveMatch(idx, 'Other', 'Live Cut', { ...opts, uri: staleUri }), now, 30), 'recent');
 });
 
 test('mbNextSlot enforces >= 1050ms spacing and parseIsrcResponse handles hits, misses, and retries', () => {
