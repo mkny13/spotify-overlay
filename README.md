@@ -163,7 +163,7 @@ Last.fm has no skip data and misses any period when scrobbling was off. In the s
 
 ## Break alarm
 
-Spotify auto-updates overwrite Spicetify's patch, which silently disables `played-markers.js`. `scripts/break-alarm.js` checks for three broken signs (`xpui.spa` present without an `xpui/` folder, `xpui/extensions/played-markers.js` missing, or `[Backup] version` in `~/.config/spicetify/config-xpui.ini` differing from Spotify's `CFBundleShortVersionString` in `Info.plist`) as well as a stale deploy (`~/.config/spicetify/Extensions/played-markers.js` missing or differing from this repo's copy), and sends a macOS notification via `osascript` when anything is wrong.
+Spotify auto-updates overwrite Spicetify's patch, which silently disables `played-markers.js`. `scripts/break-alarm.js` checks for three broken signs (`xpui.spa` present without an `xpui/` folder, `xpui/extensions/played-markers.js` missing, or `[Backup] version` in `~/.config/spicetify/config-xpui.ini` differing from Spotify's `CFBundleShortVersionString` in `Info.plist`) as well as stale copies (`xpui/extensions/played-markers.js` differing byte-for-byte from this repo's `played-markers.js`, meaning `spicetify apply` is needed, or `~/.config/spicetify/Extensions/played-markers.js` missing or differing from this repo's copy). When anything is wrong, it sends a macOS notification via `osascript`, suppressing repeat notifications while the detected reasons are unchanged (the last-notified reasons are stored in a temp state file and cleared once healthy, so notifications resume if the reasons change or after returning to healthy).
 
 Run a manual check:
 
