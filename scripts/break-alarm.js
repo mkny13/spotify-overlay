@@ -18,6 +18,7 @@ function defaultPaths() {
     configIniPath: path.join(home, '.config', 'spicetify', 'config-xpui.ini'),
     deployedExtensionPath: path.join(home, '.config', 'spicetify', 'Extensions', 'played-markers.js'),
     repoExtensionPath: path.join(__dirname, '..', 'played-markers.js'),
+    statePath: path.join(os.tmpdir(), 'com.mkny13.spotify-overlay-break-alarm.state.json'),
   };
 }
 
@@ -96,6 +97,13 @@ function inspectSpicetifyState(customPaths = {}) {
   if (!fs.existsSync(bundledExtPath)) {
     broken = true;
     reasons.push('xpui/extensions/played-markers.js is missing');
+  } else if (paths.repoExtensionPath && fs.existsSync(paths.repoExtensionPath)) {
+    const bundledBuf = fs.readFileSync(bundledExtPath);
+    const repoBuf = fs.readFileSync(paths.repoExtensionPath);
+    if (Buffer.compare(bundledBuf, repoBuf) !== 0) {
+      stale = true;
+      reasons.push('xpui/extensions/played-markers.js differs from repo copy (spicetify apply needed)');
+    }
   }
 
   const plistVersion = parseInfoPlistVersion(readUtf8IfExists(paths.infoPlistPath));
@@ -152,9 +160,13 @@ function runCli(argv = process.argv.slice(2), deps = {}) {
   const exec = deps.execFileSync ?? execFileSync;
   const platform = deps.platform ?? process.platform;
   const log = deps.log ?? console.log;
+  const statePath = { ...defaultPaths(), ...deps.paths }.statePath;
 
   const state = inspectSpicetifyState(deps.paths);
   if (!state.broken && !state.stale) {
+    if (statePath) {
+      fs.rmSync(statePath, { force: true });
+    }
     log('[break-alarm] OK: Spicetify patch and played-markers.js are up to date.');
     return state;
   }
@@ -163,12 +175,36 @@ function runCli(argv = process.argv.slice(2), deps = {}) {
     log(`[break-alarm] ${reason}`);
   }
 
-  if (platform === 'darwin') {
-    exec('osascript', ['-e', buildNotificationScript(state)]);
+  let prevReasons = null;
+  if (statePath && fs.existsSync(statePath)) {
+    try {
+      const prev = JSON.parse(fs.readFileSync(statePath, 'utf8'));
+      if (prev && Array.isArray(prev.reasons)) {
+        prevReasons = prev.reasons;
+      }
+    } catch {
+      prevReasons = null;
+    }
+  }
+
+  const reasonsChanged = JSON.stringify(prevReasons) !== JSON.stringify(state.reasons);
+  if (platform === 'darwin' && reasonsChanged) {
+    try {
+      exec('osascript', ['-e', buildNotificationScript(state)]);
+      if (statePath) {
+        fs.writeFileSync(statePath, JSON.stringify({ reasons: state.reasons }));
+      }
+    } catch (err) {
+      log(`[break-alarm] Warning: osascript notification failed: ${err && err.message ? err.message : err}`);
+    }
   }
 
   if (autoApply && state.broken) {
-    exec('brew', ['upgrade', 'spicetify-cli'], { stdio: 'inherit' });
+    try {
+      exec('brew', ['upgrade', 'spicetify-cli'], { stdio: 'inherit' });
+    } catch (err) {
+      log(`[break-alarm] Warning: brew upgrade spicetify-cli failed: ${err && err.message ? err.message : err}`);
+    }
     exec('spicetify', ['backup', 'apply'], { stdio: 'inherit' });
   }
 
@@ -180,11 +216,9 @@ if (require.main === module) {
 }
 
 module.exports = {
-  defaultPaths,
   parseInfoPlistVersion,
   parseBackupVersion,
   inspectSpicetifyState,
   parseArgs,
-  buildNotificationScript,
   runCli,
 };
