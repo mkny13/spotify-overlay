@@ -83,3 +83,31 @@ test('throws on bad options', () => {
   assert.throws(() => plan([], idx, 'notWithin', 'keep', 1.5));
   assert.doesNotThrow(() => plan([], idx, 'never', 'keep', undefined));
 });
+
+test('planCopy with stores: MBID-only and streams-only tracks are excluded by never and included by within', () => {
+  const idx = build(plays('title', 10));
+  const mbidTrack = { uri: 'spotify:track:mbid1', artist: 'MBID Artist', title: 'Variant Title' };
+  const isrcTrack = { uri: 'spotify:track:isrc1', artist: 'ISRC Artist', title: 'ISRC Variant' };
+  const streamTrack = { uri: 'spotify:track:stream1', artist: 'Stream Artist', title: 'Stream Only' };
+  const unheardTrack = { uri: 'spotify:track:unheard1', artist: 'Noone', title: 'Never Played' };
+  const tracks = [trk('title'), mbidTrack, isrcTrack, streamTrack, unheardTrack];
+
+  const mbids = new Map([
+    ['rec-mbid-1', { last: NOW - 5 * DAY, count: 2, recent: [NOW - 5 * DAY] }],
+    ['rec-mbid-2', { last: NOW - 3 * DAY, count: 1, recent: [NOW - 3 * DAY] }],
+  ]);
+  const spotifyMbids = new Map([[mbidTrack.uri, 'rec-mbid-1']]);
+  const metaCache = new Map([[isrcTrack.uri, { artist: isrcTrack.artist, title: isrcTrack.title, isrc: 'USRC12345678' }]]);
+  const isrcCache = new Map([['USRC12345678', { mbid: 'rec-mbid-2', ts: NOW }]]);
+  const streams = new Map([[streamTrack.uri, { starts: 1, plays: 1, skips: 0, msPlayed: 60000, last: NOW - 2 * DAY }]]);
+  const stores = { mbids, spotifyMbids, metaCache, isrcCache, streams };
+
+  const neverRes = planCopy(tracks, idx, { filter: 'never', sort: 'keep' }, NOW, stores);
+  assert.deepEqual(neverRes.uris, [unheardTrack.uri]);
+
+  const withinRes = planCopy(tracks, idx, { filter: 'within', days: 30, sort: 'keep' }, NOW, stores);
+  assert.deepEqual(withinRes.uris, ['spotify:track:title', mbidTrack.uri, isrcTrack.uri, streamTrack.uri]);
+
+  const notWithinRes = planCopy(tracks, idx, { filter: 'notWithin', days: 30, sort: 'keep' }, NOW, stores);
+  assert.deepEqual(notWithinRes.uris, [unheardTrack.uri]);
+});

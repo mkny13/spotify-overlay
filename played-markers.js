@@ -210,6 +210,18 @@ function combineMatch(match, streamAgg) {
   return out;
 }
 
+/**
+ * Resolve a track match using title-key lookup, cached MBID fallback (`spotifyMbids` or `metaCache` + `isrcCache`),
+ * and Spotify streaming-history export (`streams`).
+ */
+function resolveMatch(index, artist, title, opts = null) {
+  const { uri, mbids, spotifyMbids, metaCache, isrcCache, streams } = opts || {};
+  const cachedMbid = resolveMbidForUri(uri, { spotifyMbids, metaCache, isrcCache });
+  const found = lookup(index, artist, title, cachedMbid && mbids ? { mbid: cachedMbid, mbids } : null);
+  const agg = typeof uri === 'string' && streams ? streams.get(uri) : null;
+  return combineMatch(found, agg);
+}
+
 function importSummary({ plays, tracks, firstYear, lastYear }) {
   const n = (x) => Number(x).toLocaleString('en-US');
   const range = !firstYear ? '' : firstYear === lastYear ? `, ${firstYear}` : `, ${firstYear}\u2013${lastYear}`;
@@ -361,14 +373,14 @@ function checkCopyOpts({ filter, days, sort }) {
  * order. Uses the same song-level lookup and "within" rule as the dots. Ties keep source order; duplicates are kept;
  * non-track URIs are skipped. Returns {uris, matched, total, skipped}.
  */
-function planCopy(tracks, index, opts, nowSec) {
+function planCopy(tracks, index, opts, nowSec, stores = null) {
   checkCopyOpts(opts);
   const { filter, days, sort } = opts;
   let skipped = 0;
   const rows = [];
   for (const t of tracks) {
     if (typeof t.uri !== 'string' || !t.uri.startsWith('spotify:track:')) { skipped++; continue; }
-    const entry = asMatch(lookup(index, t.artist, t.title)).song;
+    const entry = asMatch(resolveMatch(index, t.artist, t.title, stores ? { ...stores, uri: t.uri } : null)).song;
     const within = !!entry && daysAgo(entry.last, nowSec) <= days;
     const keep = filter === 'all' || (filter === 'never' && !entry) || (filter === 'within' && within) || (filter === 'notWithin' && !within);
     if (keep) rows.push({ uri: t.uri, last: entry ? entry.last : null, count: entry ? entry.count : 0, i: rows.length });
@@ -395,17 +407,17 @@ function copyName(sourceName, opts) {
 }
 
 // ----- Unheard filter & queue: pure helpers -----
-function isUnheard(index, artist, title) {
-  return !asMatch(lookup(index, artist, title)).song;
+function isUnheard(index, artist, title, stores = null) {
+  return !asMatch(resolveMatch(index, artist, title, stores)).song;
 }
 
-function selectUnheard(tracks, index) {
+function selectUnheard(tracks, index, stores = null) {
   const list = tracks || [];
   const uris = [];
   let skipped = 0;
   for (const t of list) {
     if (!t || typeof t.uri !== 'string' || !t.uri.startsWith('spotify:track:')) { skipped++; continue; }
-    if (isUnheard(index, t.artist, t.title)) uris.push(t.uri);
+    if (isUnheard(index, t.artist, t.title, stores ? { ...stores, uri: t.uri } : null)) uris.push(t.uri);
   }
   return { uris, unheardCount: uris.length, total: list.length, skipped };
 }
@@ -1056,6 +1068,7 @@ if (typeof module !== 'undefined') {
     parseTrack,
     mergeTracks,
     lookup,
+    resolveMatch,
     markerKind,
     formatTooltip,
     playerLabel,
@@ -1594,12 +1607,11 @@ if (typeof window !== 'undefined') {
     cell.classList.add('pm-host');
     let dot = cell.querySelector(':scope > .pm-dot');
     const agg = streams.get(info.uri);
-    const cachedMbid = resolveMbidForUri(info.uri, { spotifyMbids, metaCache, isrcCache });
-    const found = lookup(index, artist, title, cachedMbid ? { mbid: cachedMbid, mbids } : null);
-    if (!found.song && !cachedMbid && needsIsrcResolution(info.uri, { mbidsSize: mbids.size, spotifyMbids, metaCache, isrcCache, inFlight: isrcInFlight })) {
+    const match = resolveMatch(index, artist, title, { uri: info.uri, mbids, spotifyMbids, metaCache, isrcCache, streams });
+    if (!asMatch(match).song && !resolveMbidForUri(info.uri, { spotifyMbids, metaCache, isrcCache }) && needsIsrcResolution(info.uri, { mbidsSize: mbids.size, spotifyMbids, metaCache, isrcCache, inFlight: isrcInFlight })) {
       queueIsrcResolution(info.uri);
     }
-    const match = combineMatch(found, agg), nowSec = Date.now() / 1000, kind = markerKind(match, nowSec, cfg.days);
+    const nowSec = Date.now() / 1000, kind = markerKind(match, nowSec, cfg.days);
     const skipped = isUsuallySkipped(agg, cfg.skipMinStarts, cfg.skipMinRate);
     let mark = cell.querySelector(':scope > .pm-skip');
     const plan = skipMarkerPlan(skipped, kind);
@@ -1642,24 +1654,22 @@ if (typeof window !== 'undefined') {
     const artist = item && item.artists && item.artists[0] && item.artists[0].name, title = item && item.name;
     if (!artist || !title) { playerLabelCur = null; return updatePlayerBar(); }
     const uri = item.uri;
-    const cachedMbid = resolveMbidForUri(uri, { spotifyMbids, metaCache, isrcCache });
-    let found = lookup(index, artist, title, cachedMbid ? { mbid: cachedMbid, mbids } : null);
     const copy = (e) => e ? { ...e, recent: e.recent && e.recent.slice() } : null;
-    const buildMatch = (f) => {
-      const m = { recording: copy(f.recording), song: copy(f.song) };
-      if (f.matchedAs) m.matchedAs = f.matchedAs;
-      return combineMatch(m, typeof uri === 'string' ? streams.get(uri) : null);
+    const copyMatch = (m) => {
+      const out = { recording: copy(m.recording), song: copy(m.song) };
+      if (m.matchedAs) out.matchedAs = m.matchedAs;
+      return out;
     };
-    let match = buildMatch(found);
+    const stores = { uri, mbids, spotifyMbids, metaCache, isrcCache, streams };
+    let match = copyMatch(resolveMatch(index, artist, title, stores));
     playerLabelCur = { match, capturedAt: Date.now() / 1000, never: !asMatch(match).song };
     updatePlayerBar();
-    if (!found.song && !cachedMbid && needsIsrcResolution(uri, { mbidsSize: mbids.size, spotifyMbids, metaCache, isrcCache, inFlight: isrcInFlight })) {
+    if (!asMatch(match).song && !resolveMbidForUri(uri, { spotifyMbids, metaCache, isrcCache }) && needsIsrcResolution(uri, { mbidsSize: mbids.size, spotifyMbids, metaCache, isrcCache, inFlight: isrcInFlight })) {
       const resolvedMbid = await queueIsrcResolution(uri);
       if (resolvedMbid && mbids.has(resolvedMbid)) {
         const currentItem = Spicetify.Player.data && Spicetify.Player.data.item;
         if (currentItem && currentItem.uri === uri) {
-          found = lookup(index, artist, title, { mbid: resolvedMbid, mbids });
-          match = buildMatch(found);
+          match = copyMatch(resolveMatch(index, artist, title, stores));
           playerLabelCur = { ...playerLabelCur, match, never: !asMatch(match).song };
           updatePlayerBar();
         }
@@ -1818,7 +1828,7 @@ if (typeof window !== 'undefined') {
         if (filterActive && hidePlayed) {
           const info = infos[i];
           const meta = info && rowArtistTitle(row, info);
-          if (meta && !isUnheard(index, meta.artist, meta.title)) shouldHide = true;
+          if (meta && !isUnheard(index, meta.artist, meta.title, { uri: info.uri, mbids, spotifyMbids, metaCache, isrcCache, streams })) shouldHide = true;
         }
         row.classList.toggle('pm-row-hidden', shouldHide);
         if (shouldHide) hiddenCount++;
@@ -1928,7 +1938,7 @@ if (typeof window !== 'undefined') {
       const o = opts(), needsDays = o.filter === 'notWithin' || o.filter === 'within';
       $('pm-days-row').style.display = needsDays ? 'flex' : 'none';
       try {
-        plan = planCopy(source.tracks, index, o, Date.now() / 1000);
+        plan = planCopy(source.tracks, index, o, Date.now() / 1000, { mbids, spotifyMbids, metaCache, isrcCache, streams });
         if (!nameEdited) $('pm-name').value = copyName(source.name, o);
         $('pm-preview').textContent = `${plan.matched} of ${plan.total} tracks match` + (plan.skipped ? ` · ${plan.skipped} local files skipped` : '');
       } catch (e) { plan = null; $('pm-preview').textContent = 'Enter a whole number of days (1 or more)'; }
@@ -2002,7 +2012,7 @@ if (typeof window !== 'undefined') {
     queueingUnheard = true;
     try {
       const tracks = await loadContainerTracks(uri);
-      const plan = selectUnheard(tracks, index);
+      const plan = selectUnheard(tracks, index, { mbids, spotifyMbids, metaCache, isrcCache, streams });
       if (!plan.uris.length) {
         toast(`Played markers: all ${plan.total - plan.skipped} tracks already played`);
         return;
