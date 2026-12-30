@@ -1,7 +1,7 @@
 process.env.TZ = 'UTC';
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const { normKey, looseKey, exactKey, parseTrack, mergeTracks, lookup, markerKind, formatTooltip, playerLabel, planJukeboxAdd, jukeboxToast, JUKEBOX_DEFAULT_ID, pagesToFetch, capMap, skipMarkerPlan, readSettings, syncMode, lbPage, sourceChange, LB_COUNT, isSourceStale, formatSyncStatus, normalizeSpotifyTrackUri, parseListenMbid, mergeMbids, resolveMbidForUri, needsIsrcResolution, mbNextSlot, parseIsrcResponse, flushDirty, sameSet, pollDue } = require('../played-markers.js');
+const { normKey, looseKey, exactKey, parseTrack, mergeTracks, lookup, markerKind, formatTooltip, playerLabel, planJukeboxAdd, jukeboxToast, JUKEBOX_DEFAULT_ID, pagesToFetch, capMap, skipMarkerPlan, readSettings, syncMode, lbPage, sourceChange, LB_COUNT, isSourceStale, formatSyncStatus, normalizeSpotifyTrackUri, parseListenMbid, mergeMbids, resolveMbidForUri, needsIsrcResolution, mbNextSlot, parseIsrcResponse, flushDirty, sameSet, pollDue, serializeAsync, decorateResolvedRows, syncLastfmIncremental, parsePlaylistContents, planJukeboxRefresh, runWithKeyLock } = require('../played-markers.js');
 
 const same = (a, b) => assert.equal(normKey(...a), normKey(...b), `${a} vs ${b}`);
 const differ = (a, b) => assert.notEqual(normKey(...a), normKey(...b), `${a} vs ${b}`);
@@ -1061,4 +1061,187 @@ test('pollDue: hidden vs visible and threshold boundaries', () => {
   assert.equal(pollDue(true, 1000, 11_000, 10_000), true);
   assert.equal(pollDue(true, 1000, 15_000, 10_000), true);
   assert.equal(pollDue(true, 1000, 1000, 0), true);
+});
+
+test('decorateResolvedRows: skips reused row whose URI changed during async metadata resolution', () => {
+  const rowStillMatches = { uri: 'spotify:track:aaa' };
+  const rowReused = { uri: 'spotify:track:bbb' };
+  const rowCleared = { uri: 'spotify:track:ccc' };
+  const todo = [
+    { row: rowStillMatches, info: { uri: 'spotify:track:aaa' } },
+    { row: rowReused, info: { uri: 'spotify:track:aaa2' } },
+    { row: rowCleared, info: { uri: 'spotify:track:ccc' } },
+  ];
+  // Simulate virtualized rowCleared losing its track info (e.g. unmounted/recycled)
+  rowCleared.uri = null;
+  const metaMap = new Map([
+    ['spotify:track:aaa', { artist: 'Artist A', title: 'Track A' }],
+    ['spotify:track:aaa2', { artist: 'Artist A2', title: 'Track A2' }],
+    ['spotify:track:ccc', { artist: 'Artist C', title: 'Track C' }],
+  ]);
+  const decorated = [];
+  decorateResolvedRows(
+    todo,
+    (uri) => metaMap.get(uri),
+    (row) => (row.uri ? { uri: row.uri } : null),
+    (row, info, artist, title) => decorated.push({ row, uri: info.uri, artist, title })
+  );
+  assert.deepEqual(decorated, [
+    { row: rowStillMatches, uri: 'spotify:track:aaa', artist: 'Artist A', title: 'Track A' },
+  ]);
+});
+
+test('serializeAsync: prevents overlapping runs and coalesces triggers during an in-flight run into one follow-up', async () => {
+  let active = 0;
+  let maxActive = 0;
+  let runs = 0;
+  let releaseFirst;
+  const runner = serializeAsync(async () => {
+    runs++;
+    active++;
+    maxActive = Math.max(maxActive, active);
+    if (runs === 1) {
+      await new Promise((r) => { releaseFirst = r; });
+    }
+    active--;
+  });
+
+  const p1 = runner();
+  assert.equal(runs, 1);
+  assert.equal(active, 1);
+
+  // Multiple concurrent triggers while in-flight should not start overlapping runs
+  const p2 = runner();
+  const p3 = runner();
+  await Promise.all([p2, p3]);
+  assert.equal(runs, 1);
+  assert.equal(active, 1);
+
+  // Finishing the first run triggers exactly one coalesced follow-up run
+  releaseFirst();
+  await p1;
+  assert.equal(runs, 2);
+  assert.equal(maxActive, 1);
+  assert.equal(active, 0);
+
+  // Subsequent trigger after idle runs normally
+  await runner();
+  assert.equal(runs, 3);
+  assert.equal(maxActive, 1);
+});
+
+// Last.fm incremental sync: pages are newest first, so nothing may be committed until all of them arrive.
+const lfmPage = (totalPages, ...uts) => ({
+  '@attr': { totalPages: String(totalPages) },
+  track: uts.map((t) => ({ name: `Song ${t}`, artist: { '#text': 'Artist' }, date: { uts: String(t) } })),
+});
+
+test('syncLastfmIncremental: a page-2 failure leaves maxTs and the index untouched, and a retry counts each play once', async () => {
+  const index = new Map(), dirty = new Set(), meta = { maxTs: 1000 };
+  const pages = { 1: lfmPage(3, 3000), 2: lfmPage(3, 2000), 3: lfmPage(3, 1500) };
+  let failing = true;
+  const froms = [];
+  const fetchPage = async ({ from, page }) => {
+    froms.push(from);
+    if (page === 2 && failing) throw new Error('Last.fm 500');
+    return pages[page];
+  };
+
+  await assert.rejects(syncLastfmIncremental(index, meta, 4000, fetchPage, dirty), /Last\.fm 500/);
+  assert.equal(meta.maxTs, 1000);
+  assert.equal(index.size, 0);
+  assert.equal(dirty.size, 0);
+
+  failing = false;
+  froms.length = 0;
+  await syncLastfmIncremental(index, meta, 4000, fetchPage, dirty);
+  assert.deepEqual(froms, [1001, 1001, 1001]);
+  assert.equal(meta.maxTs, 3000);
+  for (const t of [3000, 2000, 1500]) assert.equal(index.get(exactKey('Artist', `Song ${t}`)).count, 1);
+});
+
+test('syncLastfmIncremental: maxTs becomes the newest timestamp across all pages, and never goes backwards', async () => {
+  const run = async (maxTs, pages) => {
+    const index = new Map(), dirty = new Set(), meta = { maxTs };
+    const requested = [];
+    await syncLastfmIncremental(index, meta, 9999, async (p) => {
+      assert.equal(p.to, 9999);
+      requested.push(p.page);
+      return pages[p.page - 1];
+    }, dirty);
+    assert.ok(dirty.size >= pages.filter((p) => p.track.length).length);
+    return { meta, requested: requested.sort((a, b) => a - b) };
+  };
+
+  const multi = await run(1000, [2000, 5000, 3000, 1500, 1400, 1300].map((t) => lfmPage(6, t)));
+  assert.equal(multi.meta.maxTs, 5000);
+  assert.deepEqual(multi.requested, [1, 2, 3, 4, 5, 6]);
+
+  const single = await run(1000, [lfmPage(1, 1200, 1100)]);
+  assert.equal(single.meta.maxTs, 1200);
+  assert.deepEqual(single.requested, [1]);
+
+  const empty = await run(1000, [lfmPage(0)]);
+  assert.equal(empty.meta.maxTs, 1000);
+});
+
+test('parsePlaylistContents returns items array and throws on null or missing items', () => {
+  const items = [{ uri: 'spotify:track:1' }];
+  assert.equal(parsePlaylistContents({ items }), items);
+  assert.deepEqual(parsePlaylistContents({ items: [] }), []);
+  assert.throws(() => parsePlaylistContents(null), /items/);
+  assert.throws(() => parsePlaylistContents(undefined), /items/);
+  assert.throws(() => parsePlaylistContents({}), /items/);
+  assert.throws(() => parsePlaylistContents({ items: null }), /items/);
+  assert.throws(() => parsePlaylistContents({ items: 'bad' }), /items/);
+});
+
+test('planJukeboxRefresh resets jukeboxLoaded when playlist ID changes', () => {
+  assert.deepEqual(planJukeboxRefresh('pl1', true, 'pl1'), { jukeboxLoaded: true, needsRefresh: false });
+  assert.deepEqual(planJukeboxRefresh('pl1', false, 'pl1'), { jukeboxLoaded: false, needsRefresh: true });
+  assert.deepEqual(planJukeboxRefresh('pl1', true, 'pl2'), { jukeboxLoaded: false, needsRefresh: true });
+  assert.deepEqual(planJukeboxRefresh(null, false, 'pl1'), { jukeboxLoaded: false, needsRefresh: true });
+});
+
+test('runWithKeyLock ignores concurrent calls for the same key, allows different keys, and cleans up on error', async () => {
+  const inFlight = new Set();
+  let releaseFirst;
+  let calls = 0;
+
+  const p1 = runWithKeyLock(inFlight, 'uri:1', async () => {
+    calls++;
+    await new Promise((r) => { releaseFirst = r; });
+  });
+  assert.equal(inFlight.has('uri:1'), true);
+
+  // Concurrent call for same key is ignored
+  const skipped = await runWithKeyLock(inFlight, 'uri:1', async () => {
+    calls++;
+  });
+  assert.equal(skipped, false);
+  assert.equal(calls, 1);
+
+  // Falsy key is ignored
+  assert.equal(await runWithKeyLock(inFlight, '', async () => { calls++; }), false);
+  assert.equal(await runWithKeyLock(inFlight, null, async () => { calls++; }), false);
+  assert.equal(calls, 1);
+
+  // Different key runs concurrently
+  const otherRan = await runWithKeyLock(inFlight, 'uri:2', async () => {
+    calls++;
+  });
+  assert.equal(otherRan, true);
+  assert.equal(calls, 2);
+  assert.equal(inFlight.has('uri:2'), false);
+
+  releaseFirst();
+  assert.equal(await p1, true);
+  assert.equal(inFlight.has('uri:1'), false);
+
+  // Error still releases lock
+  await assert.rejects(
+    runWithKeyLock(inFlight, 'uri:1', async () => { throw new Error('boom'); }),
+    /boom/
+  );
+  assert.equal(inFlight.has('uri:1'), false);
 });
