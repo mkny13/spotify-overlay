@@ -14,8 +14,8 @@ def main():
         runs_dir = os.environ.get("MAHLER_RUNS_DIR") or os.path.expanduser("~/.mahler/runs")
         yield_file = os.path.join(runs_dir, str(run_id), "yield")
         if os.path.exists(yield_file):
-            print("yield delivered: commit your work, push the branch, and end with STATUS: YIELDED")
-            sys.exit(1)
+            print("yield delivered: commit your work, push the branch, and end with STATUS: YIELDED", file=sys.stderr)
+            sys.exit(2)
             
     tool_args = {}
     if not sys.stdin.isatty():
@@ -25,13 +25,17 @@ def main():
             pass
             
     if run_id:
-        command = tool_args.get("command", "")
+        tool_input = tool_args.get("tool_input") if isinstance(tool_args, dict) else None
+        command = tool_input.get("command") if isinstance(tool_input, dict) else ""
+        if not isinstance(command, str):
+            command = ""
         # D6: fence outward-facing steps — `gh pr create|merge` — on the epoch.
         if command and ("gh pr merge" in command or "gh pr create" in command):
             res = subprocess.run(["mahler", "lease-check"], capture_output=True, text=True)
             if res.returncode != 0:
-                print(res.stdout.strip())
-                sys.exit(1)
+                msg = res.stderr.strip() or res.stdout.strip() or "mahler lease-check failed"
+                print(msg, file=sys.stderr)
+                sys.exit(2)
                 
     if not run_id:
         # Nudge once per session if unclaimed
