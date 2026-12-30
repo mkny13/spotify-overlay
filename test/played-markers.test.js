@@ -965,6 +965,21 @@ test('resolveMatch combines title-key lookup, cached MBID fallback, and streams 
 
   // Missing/null opts falls back to plain title lookup
   assert.deepEqual(resolveMatch(idx, 'Phish', "Waitin'", null), { recording: null, song: null });
+
+  // Track with old streams export play (900d) and newer MBID listen (1d) not yet in isrcCache:
+  // without streams, resolveMatch has no song match so ISRC resolution can still be queued;
+  // once isrcCache resolves the MBID, markerKind flips from 'old' to 'recent'.
+  const staleUri = 'spotify:track:3333333333333333333333';
+  const staleMbid = 'cccccccc-cccc-cccc-cccc-cccccccccccc';
+  mbids.set(staleMbid, { last: now - 86400, count: 1, recent: [now - 86400] });
+  streams.set(staleUri, { starts: 1, plays: 1, skips: 0, msPlayed: 120000, last: now - 900 * 86400 });
+  metaCache.set(staleUri, { artist: 'Other', title: 'Live Cut', isrc: 'USRC33333333' });
+  const withoutStreams = resolveMatch(idx, 'Other', 'Live Cut', { uri: staleUri, mbids, spotifyMbids, metaCache, isrcCache });
+  assert.equal(withoutStreams.song, null);
+  assert.equal(needsIsrcResolution(staleUri, { mbidsSize: mbids.size, spotifyMbids, metaCache, isrcCache }), true);
+  assert.equal(markerKind(resolveMatch(idx, 'Other', 'Live Cut', { ...opts, uri: staleUri }), now, 30), 'old');
+  isrcCache.set('USRC33333333', { mbid: staleMbid, ts: now });
+  assert.equal(markerKind(resolveMatch(idx, 'Other', 'Live Cut', { ...opts, uri: staleUri }), now, 30), 'recent');
 });
 
 test('mbNextSlot enforces >= 1050ms spacing and parseIsrcResponse handles hits, misses, and retries', () => {

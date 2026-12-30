@@ -1607,11 +1607,11 @@ if (typeof window !== 'undefined') {
     cell.classList.add('pm-host');
     let dot = cell.querySelector(':scope > .pm-dot');
     const agg = streams.get(info.uri);
-    const match = resolveMatch(index, artist, title, { uri: info.uri, mbids, spotifyMbids, metaCache, isrcCache, streams });
-    if (!asMatch(match).song && !resolveMbidForUri(info.uri, { spotifyMbids, metaCache, isrcCache }) && needsIsrcResolution(info.uri, { mbidsSize: mbids.size, spotifyMbids, metaCache, isrcCache, inFlight: isrcInFlight })) {
+    const found = resolveMatch(index, artist, title, { uri: info.uri, mbids, spotifyMbids, metaCache, isrcCache });
+    if (!asMatch(found).song && !resolveMbidForUri(info.uri, { spotifyMbids, metaCache, isrcCache }) && needsIsrcResolution(info.uri, { mbidsSize: mbids.size, spotifyMbids, metaCache, isrcCache, inFlight: isrcInFlight })) {
       queueIsrcResolution(info.uri);
     }
-    const nowSec = Date.now() / 1000, kind = markerKind(match, nowSec, cfg.days);
+    const match = combineMatch(found, agg), nowSec = Date.now() / 1000, kind = markerKind(match, nowSec, cfg.days);
     const skipped = isUsuallySkipped(agg, cfg.skipMinStarts, cfg.skipMinRate);
     let mark = cell.querySelector(':scope > .pm-skip');
     const plan = skipMarkerPlan(skipped, kind);
@@ -1660,16 +1660,17 @@ if (typeof window !== 'undefined') {
       if (m.matchedAs) out.matchedAs = m.matchedAs;
       return out;
     };
-    const stores = { uri, mbids, spotifyMbids, metaCache, isrcCache, streams };
-    let match = copyMatch(resolveMatch(index, artist, title, stores));
+    const stores = { uri, mbids, spotifyMbids, metaCache, isrcCache };
+    const found = resolveMatch(index, artist, title, stores);
+    let match = copyMatch(combineMatch(found, typeof uri === 'string' ? streams.get(uri) : null));
     playerLabelCur = { match, capturedAt: Date.now() / 1000, never: !asMatch(match).song };
     updatePlayerBar();
-    if (!asMatch(match).song && !resolveMbidForUri(uri, { spotifyMbids, metaCache, isrcCache }) && needsIsrcResolution(uri, { mbidsSize: mbids.size, spotifyMbids, metaCache, isrcCache, inFlight: isrcInFlight })) {
+    if (!asMatch(found).song && !resolveMbidForUri(uri, { spotifyMbids, metaCache, isrcCache }) && needsIsrcResolution(uri, { mbidsSize: mbids.size, spotifyMbids, metaCache, isrcCache, inFlight: isrcInFlight })) {
       const resolvedMbid = await queueIsrcResolution(uri);
       if (resolvedMbid && mbids.has(resolvedMbid)) {
         const currentItem = Spicetify.Player.data && Spicetify.Player.data.item;
         if (currentItem && currentItem.uri === uri) {
-          match = copyMatch(resolveMatch(index, artist, title, stores));
+          match = copyMatch(resolveMatch(index, artist, title, { ...stores, streams }));
           playerLabelCur = { ...playerLabelCur, match, never: !asMatch(match).song };
           updatePlayerBar();
         }
