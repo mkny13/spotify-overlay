@@ -24,14 +24,16 @@ function makeFixture(t, overrides = {}) {
   const deployedExtensionPath = path.join(root, 'deployed-played-markers.js');
   const repoExtensionPath = path.join(root, 'repo-played-markers.js');
 
-  fs.mkdirSync(xpuiExtDir, { recursive: true });
-  fs.writeFileSync(path.join(appsDir, 'xpui.spa'), 'spa-bytes');
-  fs.writeFileSync(path.join(xpuiExtDir, 'played-markers.js'), '// bundled');
-
   const plistVersion = overrides.plistVersion ?? '1.3.2.456';
   const backupVersion = overrides.backupVersion ?? '1.3.2.456';
   const repoContent = overrides.repoContent ?? 'console.log("pm");\n';
+  const bundledContent = overrides.bundledContent ?? repoContent;
   const deployedContent = overrides.deployedContent ?? repoContent;
+  const statePath = overrides.statePath ?? path.join(root, 'break-alarm-state.json');
+
+  fs.mkdirSync(xpuiExtDir, { recursive: true });
+  fs.writeFileSync(path.join(appsDir, 'xpui.spa'), 'spa-bytes');
+  fs.writeFileSync(path.join(xpuiExtDir, 'played-markers.js'), bundledContent);
 
   if (plistVersion !== null) {
     fs.writeFileSync(
@@ -75,6 +77,7 @@ with = 2.45.0
       configIniPath,
       deployedExtensionPath,
       repoExtensionPath,
+      statePath,
     },
   };
 }
@@ -197,6 +200,7 @@ test('auto-apply is off by default and only runs when --auto-apply is passed and
   assert.equal(calls[0][0], 'osascript');
 
   // With --auto-apply and broken === true: notifies, then runs brew upgrade & spicetify backup apply
+  fs.rmSync(paths.statePath, { force: true });
   calls.length = 0;
   runCli(['--auto-apply'], {
     paths,
@@ -227,4 +231,131 @@ test('auto-apply is off by default and only runs when --auto-apply is passed and
   });
   assert.equal(calls.length, 1);
   assert.equal(calls[0][0], 'osascript');
+});
+
+test('inspectSpicetifyState sets stale (not broken) when xpui/extensions/played-markers.js differs from repo copy', (t) => {
+  const { paths } = makeFixture(t, {
+    repoContent: 'console.log("new");\n',
+    bundledContent: 'console.log("old");\n',
+    deployedContent: 'console.log("new");\n',
+  });
+
+  const res = inspectSpicetifyState(paths);
+  assert.equal(res.broken, false);
+  assert.equal(res.stale, true);
+  assert.ok(res.reasons.some((r) => r.includes('xpui/extensions/played-markers.js differs from repo copy (spicetify apply needed)')));
+});
+
+test('runCli continues to spicetify backup apply under --auto-apply when osascript or brew upgrade throws', (t) => {
+  // Case 1: osascript throws
+  {
+    const { xpuiDir, paths } = makeFixture(t);
+    fs.rmSync(xpuiDir, { recursive: true, force: true });
+    const calls = [];
+    const logs = [];
+    const mockExec = (cmd, args) => {
+      calls.push([cmd, args]);
+      if (cmd === 'osascript') {
+        throw new Error('osascript unavailable');
+      }
+    };
+
+    runCli(['--auto-apply'], {
+      paths,
+      platform: 'darwin',
+      execFileSync: mockExec,
+      log: (msg) => logs.push(msg),
+    });
+
+    assert.deepEqual(
+      calls.map(([cmd, args]) => [cmd, args]),
+      [
+        ['osascript', calls[0][1]],
+        ['brew', ['upgrade', 'spicetify-cli']],
+        ['spicetify', ['backup', 'apply']],
+      ]
+    );
+    assert.ok(logs.some((l) => l.includes('osascript')));
+    assert.equal(fs.existsSync(paths.statePath), false);
+  }
+
+  // Case 2: brew upgrade spicetify-cli throws
+  {
+    const { xpuiDir, paths } = makeFixture(t);
+    fs.rmSync(xpuiDir, { recursive: true, force: true });
+    const calls = [];
+    const logs = [];
+    const mockExec = (cmd, args) => {
+      calls.push([cmd, args]);
+      if (cmd === 'brew') {
+        throw new Error('brew failed');
+      }
+    };
+
+    runCli(['--auto-apply'], {
+      paths,
+      platform: 'darwin',
+      execFileSync: mockExec,
+      log: (msg) => logs.push(msg),
+    });
+
+    assert.deepEqual(
+      calls.map(([cmd, args]) => [cmd, args]),
+      [
+        ['osascript', calls[0][1]],
+        ['brew', ['upgrade', 'spicetify-cli']],
+        ['spicetify', ['backup', 'apply']],
+      ]
+    );
+    assert.ok(logs.some((l) => l.includes('brew')));
+    assert.equal(fs.existsSync(paths.statePath), true);
+  }
+});
+
+test('runCli deduplicates notifications via statePath, re-notifies on reason change, and clears statePath when healthy', (t) => {
+  const { xpuiDir, paths } = makeFixture(t, {
+    repoContent: 'new',
+    deployedContent: 'old',
+  });
+  const calls = [];
+  const mockExec = (cmd, args) => {
+    calls.push([cmd, args]);
+  };
+
+  // First run: notifies and writes statePath
+  runCli([], { paths, platform: 'darwin', execFileSync: mockExec, log: () => {} });
+  assert.equal(calls.length, 1);
+  assert.equal(fs.existsSync(paths.statePath), true);
+
+  // Second run with identical reasons: deduplicated (no osascript call)
+  calls.length = 0;
+  runCli([], { paths, platform: 'darwin', execFileSync: mockExec, log: () => {} });
+  assert.equal(calls.length, 0);
+
+  // Reasons change (e.g. xpuiDir removed -> broken as well): re-notifies
+  fs.rmSync(xpuiDir, { recursive: true, force: true });
+  calls.length = 0;
+  runCli([], { paths, platform: 'darwin', execFileSync: mockExec, log: () => {} });
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0][0], 'osascript');
+
+  // Corrupt statePath JSON: treated as changed, re-notifies and overwrites
+  fs.writeFileSync(paths.statePath, '{not-json');
+  calls.length = 0;
+  runCli([], { paths, platform: 'darwin', execFileSync: mockExec, log: () => {} });
+  assert.equal(calls.length, 1);
+  const saved = JSON.parse(fs.readFileSync(paths.statePath, 'utf8'));
+  assert.ok(Array.isArray(saved.reasons) && saved.reasons.length > 0);
+
+  // Healthy state: removes statePath
+  const healthy = makeFixture(t);
+  fs.writeFileSync(healthy.paths.statePath, JSON.stringify({ reasons: ['old'] }));
+  runCli([], { paths: healthy.paths, platform: 'darwin', execFileSync: mockExec, log: () => {} });
+  assert.equal(fs.existsSync(healthy.paths.statePath), false);
+});
+
+test('defaultPaths and buildNotificationScript are not exported on module.exports', () => {
+  const exported = require('../scripts/break-alarm.js');
+  assert.equal('defaultPaths' in exported, false);
+  assert.equal('buildNotificationScript' in exported, false);
 });

@@ -327,6 +327,18 @@ test('formatTooltip suppresses skip suffix when skip false', () => {
   assert.doesNotMatch(SH.formatTooltip(exp, now, 30, { skip: false }), /Skipped/);
 });
 
+test('formatTooltip uses sourceLabel in disagree suffix and defaults to History', () => {
+  const t1 = 1700000000, t2 = t1 + 200000, now = t2 + 86400;
+  const exportLater = SH.combineLast({ last: t1, count: 2, recent: [t1] }, { starts: 2, plays: 2, skips: 0, last: t2 });
+  const sourceLater = SH.combineLast({ last: t2, count: 2, recent: [t2] }, { starts: 2, plays: 2, skips: 0, last: t1 });
+  assert.match(SH.formatTooltip(exportLater, now, 30, { sourceLabel: 'ListenBrainz' }), /· ListenBrainz .*, export .* \(export is later\)$/);
+  assert.doesNotMatch(SH.formatTooltip(exportLater, now, 30, { sourceLabel: 'ListenBrainz' }), /Last\.fm/);
+  assert.match(SH.formatTooltip(exportLater, now, 30, { sourceLabel: 'Last.fm' }), /· Last\.fm .*, export .* \(export is later\)$/);
+  assert.match(SH.formatTooltip(exportLater, now, 30), /· History .*, export .* \(export is later\)$/);
+  assert.match(SH.formatTooltip(sourceLater, now, 30, { sourceLabel: 'ListenBrainz' }), /\(ListenBrainz is later\)$/);
+  assert.match(SH.formatTooltip(sourceLater, now, 30), /\(History is later\)$/);
+});
+
 test('combineMatch leaves a match alone without an aggregate and fills only the recording level with one', () => {
   const m = { recording: null, song: { last: 5, count: 1, recent: [] } };
   assert.equal(SH.combineMatch(m, undefined), m);
@@ -684,6 +696,25 @@ test('lbPage: an edge second spanning pages keeps every id seen', () => {
   assert.equal(p2Omitted.edge.ids.length, 3);
 });
 
+test('lbPage: full page of LB_COUNT listens sharing edge.ts steps cursor to edge.ts', () => {
+  const fullSameSecond = Array.from({ length: LB_COUNT }, (_, i) => listen(500, 'A', `t${i}`));
+  const p1 = lbPage(fullSameSecond, null);
+  assert.equal(p1.done, false);
+  assert.equal(p1.fresh.length, LB_COUNT);
+  assert.equal(p1.cursor, 501);
+  assert.equal(p1.edge.ts, 500);
+
+  const p2 = lbPage(fullSameSecond, p1.edge);
+  assert.equal(p2.fresh.length, 0);
+  assert.equal(p2.done, false);
+  assert.equal(p2.cursor, 500);
+  assert.equal(p2.edge, null);
+
+  // Partial page (< LB_COUNT) with all entries already seen still finishes
+  const partialSameSecond = fullSameSecond.slice(0, LB_COUNT - 1);
+  assert.equal(lbPage(partialSameSecond, p1.edge).done, true);
+});
+
 test('sourceChange', () => {
   assert.equal(sourceChange({ user: 'bob' }, 'lastfm', 'bob'), 'keep'); // old databases have no source: Last.fm
   assert.equal(sourceChange({ user: 'bob' }, 'lastfm', 'eve'), 'wipe');
@@ -691,6 +722,15 @@ test('sourceChange', () => {
   assert.equal(sourceChange({ user: 'lbbob', source: 'listenbrainz' }, 'listenbrainz', 'lbbob'), 'keep');
   assert.equal(sourceChange({ user: 'lbbob', source: 'listenbrainz' }, 'listenbrainz', 'other'), 'wipe');
   assert.equal(sourceChange({ user: 'lbbob', source: 'listenbrainz' }, 'lastfm', 'bob'), 'switch');
+  // Incomplete full sync must wipe on source switch
+  assert.equal(sourceChange({ user: 'bob', source: 'lastfm', sync: { to: 100, totalPages: 10, done: [1] } }, 'listenbrainz', 'lbbob'), 'wipe');
+  assert.equal(sourceChange({ user: 'lbbob', source: 'listenbrainz', lbSync: { full: true, cursor: 100 } }, 'lastfm', 'bob'), 'wipe');
+  // Non-full (incremental) lbSync does not force a wipe
+  assert.equal(sourceChange({ user: 'lbbob', source: 'listenbrainz', lbSync: { full: false, cursor: 100 } }, 'lastfm', 'bob'), 'switch');
+  // Prior per-source username mismatch wipes; matching or absent prior username switches
+  assert.equal(sourceChange({ user: 'lbbob', source: 'listenbrainz', users: { lastfm: 'bob', listenbrainz: 'lbbob' } }, 'lastfm', 'alice'), 'wipe');
+  assert.equal(sourceChange({ user: 'lbbob', source: 'listenbrainz', users: { lastfm: 'bob', listenbrainz: 'lbbob' } }, 'lastfm', 'bob'), 'switch');
+  assert.equal(sourceChange({ user: 'lbbob', source: 'listenbrainz', users: { listenbrainz: 'lbbob' } }, 'lastfm', 'bob'), 'switch');
 });
 
 test('readSettings: source and ListenBrainz username', () => {
@@ -915,14 +955,50 @@ test('resolveMbidForUri and needsIsrcResolution check spotifyMbids, metaCache, i
   assert.equal(resolveMbidForUri('spotify:track:1111111111111111111111', { spotifyMbids, metaCache, isrcCache }), MBID_2);
   assert.equal(resolveMbidForUri('spotify:track:2222222222222222222222', { spotifyMbids, metaCache, isrcCache }), null);
 
-  assert.equal(needsIsrcResolution(SP_URI_1, { mbidsSize: 1, spotifyMbids, metaCache, isrcCache, inFlight }), false);
-  assert.equal(needsIsrcResolution('spotify:track:1111111111111111111111', { mbidsSize: 1, spotifyMbids, metaCache, isrcCache, inFlight }), false);
-  assert.equal(needsIsrcResolution('spotify:track:2222222222222222222222', { mbidsSize: 1, spotifyMbids, metaCache, isrcCache, inFlight }), false);
-  assert.equal(needsIsrcResolution('spotify:track:3333333333333333333333', { mbidsSize: 1, spotifyMbids, metaCache, isrcCache, inFlight }), false);
-  assert.equal(needsIsrcResolution('spotify:track:4444444444444444444444', { mbidsSize: 1, spotifyMbids, metaCache, isrcCache, inFlight }), false);
-  assert.equal(needsIsrcResolution('spotify:track:5555555555555555555555', { mbidsSize: 0, spotifyMbids, metaCache, isrcCache, inFlight }), false);
-  assert.equal(needsIsrcResolution('spotify:track:5555555555555555555555', { mbidsSize: 1, spotifyMbids, metaCache, isrcCache, inFlight }), true);
-  assert.equal(needsIsrcResolution('spotify:local:foo', { mbidsSize: 1, spotifyMbids, metaCache, isrcCache, inFlight }), false);
+  assert.equal(needsIsrcResolution(SP_URI_1, { mbidsSize: 1, spotifyMbids, metaCache, isrcCache, inFlight, nowSec: 1700000100 }), false);
+  assert.equal(needsIsrcResolution('spotify:track:1111111111111111111111', { mbidsSize: 1, spotifyMbids, metaCache, isrcCache, inFlight, nowSec: 1700000100 }), false);
+  assert.equal(needsIsrcResolution('spotify:track:2222222222222222222222', { mbidsSize: 1, spotifyMbids, metaCache, isrcCache, inFlight, nowSec: 1700000100 }), false);
+  assert.equal(needsIsrcResolution('spotify:track:3333333333333333333333', { mbidsSize: 1, spotifyMbids, metaCache, isrcCache, inFlight, nowSec: 1700000100 }), false);
+  assert.equal(needsIsrcResolution('spotify:track:4444444444444444444444', { mbidsSize: 1, spotifyMbids, metaCache, isrcCache, inFlight, nowSec: 1700000100 }), false);
+  assert.equal(needsIsrcResolution('spotify:track:5555555555555555555555', { mbidsSize: 0, spotifyMbids, metaCache, isrcCache, inFlight, nowSec: 1700000100 }), false);
+  assert.equal(needsIsrcResolution('spotify:track:5555555555555555555555', { mbidsSize: 1, spotifyMbids, metaCache, isrcCache, inFlight, nowSec: 1700000100 }), true);
+  assert.equal(needsIsrcResolution('spotify:local:foo', { mbidsSize: 1, spotifyMbids, metaCache, isrcCache, inFlight, nowSec: 1700000100 }), false);
+});
+
+test('needsIsrcResolution expires negative isrcCache entries after 30 days while keeping positive entries', () => {
+  const TTL = 30 * 86400;
+  const baseTs = 1700000000;
+  const metaCache = new Map([
+    ['spotify:track:1111111111111111111111', { artist: 'A', title: 'Pos', isrc: 'USRCPOS00001' }],
+    ['spotify:track:2222222222222222222222', { artist: 'A', title: 'Neg', isrc: 'USRCNEG00002' }],
+  ]);
+  const isrcCache = new Map([
+    ['USRCPOS00001', { mbid: MBID_1, ts: baseTs }],
+    ['USRCNEG00002', { mbid: null, ts: baseTs }],
+  ]);
+
+  // Fresh negative entry (< 30 days): does not need resolution
+  assert.equal(
+    needsIsrcResolution('spotify:track:2222222222222222222222', { mbidsSize: 1, metaCache, isrcCache, nowSec: baseTs + TTL - 1 }),
+    false
+  );
+  // Expired negative entry (at and past 30 days): needs resolution
+  assert.equal(
+    needsIsrcResolution('spotify:track:2222222222222222222222', { mbidsSize: 1, metaCache, isrcCache, nowSec: baseTs + TTL }),
+    true
+  );
+  assert.equal(
+    needsIsrcResolution('spotify:track:2222222222222222222222', { mbidsSize: 1, metaCache, isrcCache, nowSec: baseTs + TTL + 86400 }),
+    true
+  );
+  // Positive entry never expires
+  assert.equal(
+    needsIsrcResolution('spotify:track:1111111111111111111111', { mbidsSize: 1, metaCache, isrcCache, nowSec: baseTs + TTL * 10 }),
+    false
+  );
+  // resolveMbidForUri still returns null for negative entries and MBID for positive entries
+  assert.equal(resolveMbidForUri('spotify:track:2222222222222222222222', { metaCache, isrcCache }), null);
+  assert.equal(resolveMbidForUri('spotify:track:1111111111111111111111', { metaCache, isrcCache }), MBID_1);
 });
 
 test('mbNextSlot enforces >= 1050ms spacing and parseIsrcResponse handles hits, misses, and retries', () => {
