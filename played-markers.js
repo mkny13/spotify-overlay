@@ -737,6 +737,7 @@ function trackFromGraphQL(r) {
 
 // ----- MusicBrainz recording ID (MBID) matching & ISRC resolution (pure) -----
 const MB_MIN_SPACING_MS = 1050;
+const ISRC_NEG_TTL_SEC = 30 * 86400;
 
 /** Normalize a Spotify track URL, URI, or bare 22-char base62 ID into `spotify:track:<id>`; null otherwise. */
 function normalizeSpotifyTrackUri(id) {
@@ -790,15 +791,22 @@ function resolveMbidForUri(uri, { spotifyMbids, metaCache, isrcCache } = {}) {
   return null;
 }
 
+/** True when an `isrcCache` entry is missing or an expired negative (`mbid == null`) entry. */
+function isIsrcCacheMissOrExpired(cached, nowSec = Math.floor(Date.now() / 1000)) {
+  if (!cached) return true;
+  if (cached.mbid) return false;
+  return !(Number.isFinite(cached.ts) && (nowSec - cached.ts) < ISRC_NEG_TTL_SEC);
+}
+
 /** True when `uri` should be queued for background Spotify ISRC -> MusicBrainz MBID resolution. */
-function needsIsrcResolution(uri, { mbidsSize = 0, spotifyMbids, metaCache, isrcCache, inFlight } = {}) {
+function needsIsrcResolution(uri, { mbidsSize = 0, spotifyMbids, metaCache, isrcCache, inFlight, nowSec = Math.floor(Date.now() / 1000) } = {}) {
   if (!(mbidsSize > 0) || typeof uri !== 'string' || !trackIdsFromUris([uri]).length) return false;
   if (inFlight && inFlight.has(uri)) return false;
   if (spotifyMbids && spotifyMbids.has(uri)) return false;
   const m = metaCache && metaCache.get(uri);
   if (m) {
     if (!m.isrc) return false;
-    if (isrcCache && isrcCache.has(m.isrc)) return false;
+    if (isrcCache && !isIsrcCacheMissOrExpired(isrcCache.get(m.isrc), nowSec)) return false;
   }
   return true;
 }
@@ -1504,7 +1512,8 @@ if (typeof window !== 'undefined') {
             let resolvedMbid = resolveMbidForUri(uri, { spotifyMbids, metaCache, isrcCache });
             const m = metaCache.get(uri);
             const isrc = m && m.isrc;
-            if (!resolvedMbid && isrc && !isrcCache.has(isrc)) {
+            const nowSec = Math.floor(Date.now() / 1000);
+            if (!resolvedMbid && isrc && isIsrcCacheMissOrExpired(isrcCache.get(isrc), nowSec)) {
               const res = await fetchIsrcMbid(isrc);
               if (res.ok) {
                 const entry = { mbid: res.mbid, ts: Math.floor(Date.now() / 1000) };
@@ -1515,9 +1524,9 @@ if (typeof window !== 'undefined') {
                   await done(tx);
                 } catch (e) { log('isrcCache persist failed', e); }
                 resolvedMbid = res.mbid;
-                if (resolvedMbid && mbids.has(resolvedMbid)) { version++; schedule(); }
               }
             }
+            if (resolvedMbid && mbids.has(resolvedMbid)) { version++; schedule(); }
             const p = isrcResolvers.get(uri);
             if (p) { isrcResolvers.delete(uri); p.resolve(resolvedMbid || null); }
             isrcInFlight.delete(uri);
