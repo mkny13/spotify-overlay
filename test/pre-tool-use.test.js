@@ -55,7 +55,8 @@ test('exits 2 with yield message on stderr when yield file exists', () => {
 
     const res = runHook({ tool_input: { command: 'git status' } }, { binDir, runsDir });
     assert.equal(res.status, 2);
-    assert.match(res.stderr, /yield delivered/);
+    assert.match(res.stderr, /yield delivered: report your handoff and end with STATUS: YIELDED/);
+    assert.doesNotMatch(res.stderr, /commit|push/i);
   });
 });
 
