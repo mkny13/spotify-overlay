@@ -635,6 +635,30 @@ async function syncLastfmIncremental(index, meta, nowSec, fetchPage, dirty) {
   }
 }
 
+/**
+ * Fetch every ListenBrainz listen newer than meta.maxTs, then merge them and advance meta.maxTs together.
+ * Same all-or-nothing rule as syncLastfmIncremental: if any page fails, nothing passed in is changed.
+ */
+async function syncListenBrainzIncremental(index, meta, nowSec, fetchListens, dirty, mbids, spotifyMbids, dirtyMbids, dirtySpotifyMbids) {
+  const min = meta.maxTs;
+  const fetched = [];
+  let cursor = nowSec + 1, edge = null;
+  for (;;) {
+    const p = lbPage(await fetchListens({ max_ts: String(cursor), min_ts: String(min) }), edge);
+    if (p.fresh.length) fetched.push(p.fresh);
+    if (p.done) break;
+    ({ cursor, edge } = p);
+  }
+  for (const listens of fetched) {
+    const r = mergeTracks(index, listens);
+    r.dirty.forEach((k) => dirty.add(k));
+    meta.maxTs = Math.max(meta.maxTs, r.maxTs);
+    const rm = mergeMbids(mbids, listens, spotifyMbids);
+    rm.dirtyMbids.forEach((k) => dirtyMbids.add(k));
+    rm.dirtySpotify.forEach((k) => dirtySpotifyMbids.add(k));
+  }
+}
+
 // ----- "In playlists…": which of my playlists contain a track (pure helpers) -----
 
 /** One playlist item ({uri, name, artists[0].name}) -> [uri, "Artist – Title", exactKey, normKey, looseKey]; null without a title. */
@@ -1063,6 +1087,7 @@ if (typeof module !== 'undefined') {
     readSettings,
     syncMode,
     syncLastfmIncremental,
+    syncListenBrainzIncremental,
     lbPage,
     sourceChange,
     LB_COUNT,
@@ -1312,9 +1337,17 @@ if (typeof window !== 'undefined') {
     }
   }
 
-  /** Walk listens newest -> oldest from now down to meta.maxTs (exclusive), or all of them on a first sync. Resumable via meta.lbSync. */
+  /**
+   * Walk listens newest -> oldest. Incremental pulls (down to meta.maxTs, exclusive) are all-or-nothing;
+   * a first sync, or a pull already saved in meta.lbSync, resumes from its cursor.
+   */
   async function syncListenBrainz(dirty, dirtyMbids, dirtySpotifyMbids) {
-    if (!meta.lbSync) meta.lbSync = { min: meta.maxTs || 0, cursor: Math.floor(Date.now() / 1000) + 1, edge: null, full: !meta.maxTs, pages: 0 };
+    if (!meta.lbSync && meta.maxTs) {
+      await syncListenBrainzIncremental(index, meta, Math.floor(Date.now() / 1000), lb, dirty, mbids, spotifyMbids, dirtyMbids, dirtySpotifyMbids);
+      await flush(dirty, dirtyMbids, dirtySpotifyMbids);
+      return;
+    }
+    if (!meta.lbSync) meta.lbSync = { min: 0, cursor: Math.floor(Date.now() / 1000) + 1, edge: null, full: true, pages: 0 };
     const st = meta.lbSync;
     if (st.full && !st.pages) toast('Played markers: downloading your ListenBrainz history in the background');
     for (;;) {

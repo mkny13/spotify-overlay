@@ -1,7 +1,7 @@
 process.env.TZ = 'UTC';
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const { normKey, looseKey, exactKey, parseTrack, mergeTracks, lookup, resolveMatch, markerKind, formatTooltip, playerLabel, planJukeboxAdd, jukeboxToast, JUKEBOX_DEFAULT_ID, pagesToFetch, capMap, skipMarkerPlan, readSettings, syncMode, lbPage, sourceChange, LB_COUNT, isSourceStale, formatSyncStatus, normalizeSpotifyTrackUri, parseListenMbid, mergeMbids, resolveMbidForUri, needsIsrcResolution, mbNextSlot, parseIsrcResponse, flushDirty, sameSet, pollDue, serializeAsync, decorateResolvedRows, syncLastfmIncremental, parsePlaylistContents, planJukeboxRefresh, runWithKeyLock } = require('../played-markers.js');
+const { normKey, looseKey, exactKey, parseTrack, mergeTracks, lookup, resolveMatch, markerKind, formatTooltip, playerLabel, planJukeboxAdd, jukeboxToast, JUKEBOX_DEFAULT_ID, pagesToFetch, capMap, skipMarkerPlan, readSettings, syncMode, lbPage, sourceChange, LB_COUNT, isSourceStale, formatSyncStatus, normalizeSpotifyTrackUri, parseListenMbid, mergeMbids, resolveMbidForUri, needsIsrcResolution, mbNextSlot, parseIsrcResponse, flushDirty, sameSet, pollDue, serializeAsync, decorateResolvedRows, syncLastfmIncremental, syncListenBrainzIncremental, parsePlaylistContents, planJukeboxRefresh, runWithKeyLock } = require('../played-markers.js');
 
 const same = (a, b) => assert.equal(normKey(...a), normKey(...b), `${a} vs ${b}`);
 const differ = (a, b) => assert.notEqual(normKey(...a), normKey(...b), `${a} vs ${b}`);
@@ -1280,6 +1280,72 @@ test('syncLastfmIncremental: maxTs becomes the newest timestamp across all pages
 
   const empty = await run(1000, [lfmPage(0)]);
   assert.equal(empty.meta.maxTs, 1000);
+});
+
+// ListenBrainz incremental sync: pages are newest first, so nothing may be committed until all of them arrive.
+const lbListen = (ts, name = `Song ${ts}`) => ({
+  listened_at: ts,
+  recording_msid: `msid-${name}`,
+  track_metadata: { artist_name: 'Artist', track_name: name, mbid_mapping: { recording_mbid: `${String(ts).padStart(8, '0')}-0000-0000-0000-000000000000` }, additional_info: { spotify_id: `https://open.spotify.com/track/${String(ts).padStart(22, '0')}` } },
+});
+const lbState = (maxTs) => ({ index: new Map(), mbids: new Map(), spotifyMbids: new Map(), dirty: new Set(), dirtyMbids: new Set(), dirtySpotifyMbids: new Set(), meta: { maxTs } });
+const lbRun = (s, fetchListens, nowSec) => syncListenBrainzIncremental(s.index, s.meta, nowSec, fetchListens, s.dirty, s.mbids, s.spotifyMbids, s.dirtyMbids, s.dirtySpotifyMbids);
+
+test('syncListenBrainzIncremental: a page-2 failure leaves everything untouched, and a retry counts each play once', async () => {
+  const now = Math.floor(Date.now() / 1000), min = now - 1000;
+  const listens = [lbListen(now - 10), lbListen(now - 20), lbListen(now - 30)];
+  let failing = true;
+  const requests = [];
+  const fetchListens = async (params) => {
+    requests.push(params);
+    const page = listens.filter((l) => l.listened_at < Number(params.max_ts)).slice(0, 2);
+    if (requests.length === 2 && failing) throw new Error('ListenBrainz 500');
+    return page;
+  };
+  const s = lbState(min);
+
+  await assert.rejects(lbRun(s, fetchListens, now), /ListenBrainz 500/);
+  assert.equal(s.meta.maxTs, min);
+  assert.equal(s.meta.lbSync, undefined);
+  for (const c of [s.index, s.mbids, s.spotifyMbids, s.dirty, s.dirtyMbids, s.dirtySpotifyMbids]) assert.equal(c.size, 0);
+
+  failing = false;
+  requests.length = 0;
+  await lbRun(s, fetchListens, now);
+  assert.deepEqual(requests[0], { max_ts: String(now + 1), min_ts: String(min) });
+  assert.ok(requests.every((r) => r.min_ts === String(min)));
+  assert.equal(s.meta.maxTs, now - 10);
+  for (const l of listens) assert.equal(s.index.get(exactKey('Artist', l.track_metadata.track_name)).count, 1);
+  assert.equal(s.mbids.size, 3);
+  assert.equal(s.spotifyMbids.size, 3);
+  assert.equal(s.dirtyMbids.size, 3);
+  assert.equal(s.dirtySpotifyMbids.size, 3);
+  assert.ok(s.dirty.size >= 3);
+});
+
+test('syncListenBrainzIncremental: maxTs becomes the newest timestamp across all pages, and never goes backwards', async () => {
+  const now = Math.floor(Date.now() / 1000);
+  const pages = [[lbListen(now - 5)], [lbListen(now - 50)], []];
+  const s = lbState(now - 1000);
+  await lbRun(s, async () => pages.shift(), now);
+  assert.equal(s.meta.maxTs, now - 5);
+  assert.equal(pages.length, 0);
+
+  const empty = lbState(now - 1000);
+  await lbRun(empty, async () => [], now);
+  assert.equal(empty.meta.maxTs, now - 1000);
+  assert.equal(empty.index.size, 0);
+});
+
+test('syncListenBrainzIncremental: listens repeated at the page edge second are counted once', async () => {
+  const now = Math.floor(Date.now() / 1000), edge = now - 20;
+  const a = lbListen(now - 10, 'A'), b = lbListen(edge, 'B'), c = lbListen(edge, 'C'), d = lbListen(now - 30, 'D');
+  const pages = [[a, b], [b, c, d], [d]];
+  const cursors = [];
+  const s = lbState(now - 1000);
+  await lbRun(s, async (p) => { cursors.push(p.max_ts); return pages.shift(); }, now);
+  assert.deepEqual(cursors, [String(now + 1), String(edge + 1), String(now - 29)]);
+  for (const n of ['A', 'B', 'C', 'D']) assert.equal(s.index.get(exactKey('Artist', n)).count, 1);
 });
 
 test('parsePlaylistContents returns items array and throws on null or missing items', () => {
