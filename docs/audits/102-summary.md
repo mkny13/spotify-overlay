@@ -1,6 +1,6 @@
 # Fresh-eyes code and design audit — summary
 
-The extension's core matching logic and database layout are solid, and nothing in the codebase has broken since the three area audits ran. The real bugs are in edge cases where two actions happen at once (such as double-clicking a heart, scrolling quickly, or switching sync sources mid-sync) and in the helper scripts that watch for Spotify updates and upstream API changes. None of these require rewriting the extension or splitting it into multiple files. Below are the 19 distinct findings ranked by what goes wrong for you, followed by 10 ready-to-file issue drafts and 5 decisions for you to weigh in on.
+The extension's core matching logic and database layout are solid, and nothing in the codebase has broken since the three area audits ran. The real bugs are in edge cases where two actions happen at once (such as double-clicking a heart, scrolling quickly, or switching sync sources mid-sync) and in the helper scripts that watch for Spotify updates and upstream API changes. None of these require rewriting the extension or splitting it into multiple files. Below are the 20 distinct findings ranked by what goes wrong for you, followed by 10 issues filed from them and 5 decisions for you to weigh in on.
 
 ## Ranked findings
 
@@ -46,7 +46,7 @@ Existing open and closed GitHub issues were checked (`gh issue list --state all`
 - **Fix:** Add a per-URI `likedInFlight` Set in `onHeartClick`; add a `jukeboxAdding` guard in `addToJukebox` and reset `jukeboxLoaded = false` when `jukeboxId !== cfg.jukebox`; add a `queueingUnheard` guard in `queueUnheard` and throw when `PlaylistAPI.getContents` returns a falsy/missing `items` array.
 - **Acceptance check:** Unit tests for any extracted pure guard/state helpers pass, `node --test` passes, and live check confirms rapid heart clicks and `Alt+J` do not desync or duplicate.
 - **Suggested type and size:** `type:bug`, `size:s`
-- **Filed:** pending
+- **Filed:** [#113](https://github.com/mkny13/spotify-overlay/issues/113)
 
 ### `S02` — Fix `lbPage` same-second full-page stop, `sourceChange` edge cases, and `disagree` tooltip label
 - **Sources:** `sync-matching-5`, `sync-matching-6`, `sync-matching-9`
@@ -54,7 +54,7 @@ Existing open and closed GitHub issues were checked (`gh issue list --state all`
 - **Fix:** In `lbPage`, step `cursor` to `edge.ts` (instead of `done: true`) when `fresh.length === 0` on a full page sharing `edge.ts`. In `sourceChange`, wipe when switching away from an incomplete `meta.sync`/`meta.lbSync` or when the username for the target source changed. In `formatTooltip`, accept a `sourceLabel` (or use `"History"`) instead of hardcoding `"Last.fm"`.
 - **Acceptance check:** Unit tests in `test/played-markers.test.js` cover `lbPage` with 1,000 identical timestamps, `sourceChange` incomplete-sync/user-change cases, and `formatTooltip` `disagree` text; `node --test` passes.
 - **Suggested type and size:** `type:bug`, `size:s`
-- **Filed:** pending
+- **Filed:** [#114](https://github.com/mkny13/spotify-overlay/issues/114)
 
 ### `S03` — Fix Last.fm incremental sync advancing `meta.maxTs` before all pages complete
 - **Sources:** `sync-matching-2`
@@ -62,7 +62,7 @@ Existing open and closed GitHub issues were checked (`gh issue list --state all`
 - **Fix:** Keep `meta.maxTs` at its pre-sync value (track the new high-water mark locally) during incremental sync and commit the new `meta.maxTs` only after `runPages` finishes all pages `2..total`.
 - **Acceptance check:** Pure helper or unit test simulating a page-2 failure in incremental mode confirms `meta.maxTs` is not advanced past unfetched pages; `node --test` passes.
 - **Suggested type and size:** `type:bug`, `size:s`
-- **Filed:** pending
+- **Filed:** [#115](https://github.com/mkny13/spotify-overlay/issues/115)
 
 ### `S04` — Serialize `scan()` and re-verify row URI after async `resolveMeta`
 - **Sources:** `spotify-surface-1`, `spotify-surface-7`
@@ -70,7 +70,7 @@ Existing open and closed GitHub issues were checked (`gh issue list --state all`
 - **Fix:** Serialize `scan()` with an `inFlight` / `rescan` flag, cache `rowInfo(row)` once per row per scan, reuse `rowArtistTitle(row, info)`, and verify `rowInfo(row)?.uri === info.uri` after `resolveMeta` before calling `decorate`.
 - **Acceptance check:** Unit test verifying a reused row whose URI changed during async metadata resolution is skipped rather than decorated with stale metadata; `node --test` passes.
 - **Suggested type and size:** `type:bug`, `size:s`
-- **Filed:** pending
+- **Filed:** [#116](https://github.com/mkny13/spotify-overlay/issues/116)
 
 ### `S05` — Do not let `refreshPlaylists({ force: true })` share an in-flight non-forced refresh
 - **Sources:** `spotify-surface-4`
@@ -78,7 +78,7 @@ Existing open and closed GitHub issues were checked (`gh issue list --state all`
 - **Fix:** Track `plRefreshForce`; if `plRefresh` is active and `force` is `true` while `!plRefreshForce`, await the current `plRefresh` and then start a fresh forced refresh.
 - **Acceptance check:** Unit test (if coordinator logic is extracted to a pure helper) for `force: true` during an active non-forced refresh; `node --test` passes.
 - **Suggested type and size:** `type:bug`, `size:xs`
-- **Filed:** pending
+- **Filed:** [#117](https://github.com/mkny13/spotify-overlay/issues/117)
 
 ### `S06` — Harden `break-alarm.js` against unapplied copies, command failures, and hourly notification spam
 - **Sources:** `tooling-structure-1`, `tooling-structure-2`, `tooling-structure-6`
@@ -86,7 +86,7 @@ Existing open and closed GitHub issues were checked (`gh issue list --state all`
 - **Fix:** Compare `bundledExtPath` bytes against `repoExtensionPath` in `inspectSpicetifyState`; wrap `osascript` and `brew upgrade` in `try/catch` in `runCli` so `spicetify backup apply` still runs under `--auto-apply`; persist the last notified `reasons` key in a state file so hourly runs only notify on state transitions; remove unused `defaultPaths` and `buildNotificationScript` from `module.exports`.
 - **Acceptance check:** Unit tests in `test/break-alarm.test.js` cover differing `bundledExtPath`, `osascript`/`brew` failures under `--auto-apply`, and notification deduplication; `node --test` passes.
 - **Suggested type and size:** `type:bug`, `size:s`
-- **Filed:** pending
+- **Filed:** [#118](https://github.com/mkny13/spotify-overlay/issues/118)
 
 ### `S07` — Trigger row re-decoration when `drainIsrcQueue` resolves from `isrcCache`, and expire negative cache entries
 - **Sources:** `sync-matching-3`, `sync-matching-10`
@@ -94,7 +94,7 @@ Existing open and closed GitHub issues were checked (`gh issue list --state all`
 - **Fix:** Call `version++; schedule();` whenever `resolvedMbid && mbids.has(resolvedMbid)` after `resolveMeta(batch)`, regardless of whether the ISRC came from `fetchIsrcMbid` or `isrcCache`. Either expire `mbid: null` entries using `ts` (e.g. after 30 days) or drop the unused `ts` field.
 - **Acceptance check:** Unit test for `resolveMbidForUri` / `needsIsrcResolution` (and negative-cache expiry if added); `node --test` passes.
 - **Suggested type and size:** `type:bug`, `size:s`
-- **Filed:** pending
+- **Filed:** [#119](https://github.com/mkny13/spotify-overlay/issues/119)
 
 ### `S08` — Unify track matching across dots, tooltips, and filters
 - **Sources:** `sync-matching-1`, `sync-matching-7`
@@ -102,7 +102,7 @@ Existing open and closed GitHub issues were checked (`gh issue list --state all`
 - **Fix:** Extract a single pure `resolveMatch` helper (or pass optional `{ mbids, spotifyMbids, metaCache, isrcCache, streams }` into `planCopy`, `isUnheard`, and `selectUnheard`) and pass the local stores from `scan()`, `queueUnheard()`, and `openCopyModal()`.
 - **Acceptance check:** Unit tests in `test/played-markers.test.js`, `test/playlist-copy.test.js`, and `test/unheard-filter.test.js` verify MBID-only and `streams`-only tracks are excluded by `isUnheard`/`selectUnheard`/`planCopy(..., 'never')` and included by `planCopy(..., 'within')`; `node --test` passes.
 - **Suggested type and size:** `type:bug`, `size:m`
-- **Filed:** pending
+- **Filed:** [#120](https://github.com/mkny13/spotify-overlay/issues/120)
 
 ### `S09` — Tighten `check-upstream.js` contract checks and escalate repeated weekly outages
 - **Sources:** `tooling-structure-3`, `tooling-structure-4`, `tooling-structure-5`
@@ -110,7 +110,7 @@ Existing open and closed GitHub issues were checked (`gh issue list --state all`
 - **Fix:** Require a high parse rate (e.g. `>= 80%`) and verify `additional_info.artist_names` and `additional_info.spotify_id` presence in `checkListens`; treat `408` and non-JSON `403` WAF challenges as `unreachable` (`exit 2`); in `upstream-check.yml`, escalate when consecutive weekly runs fail with `status 2`.
 - **Acceptance check:** Unit tests in `test/check-upstream.test.js` cover dropped `artist_names`/`spotify_id`, majority-malformed listens, and non-JSON `403` returning `exit 2`; `node --test` passes.
 - **Suggested type and size:** `type:bug`, `size:s`
-- **Filed:** pending
+- **Filed:** [#121](https://github.com/mkny13/spotify-overlay/issues/121)
 
 ### `S10` — Validate numeric settings in `readSettings` and clarify partial-copy failure toast
 - **Sources:** `spotify-surface-6`, `spotify-surface-8`
@@ -118,7 +118,7 @@ Existing open and closed GitHub issues were checked (`gh issue list --state all`
 - **Fix:** Validate `days`, `skipMinStarts`, and `skipMinRate` as positive numbers in `readSettings` (falling back to defaults when invalid, matching `staleHours`), and mention in `openCopyModal`'s error toast if `newUri` was already created.
 - **Acceptance check:** Unit tests in `test/played-markers.test.js` for invalid `days`/`skipMinStarts`/`skipMinRate` in `readSettings`; `node --test` passes.
 - **Suggested type and size:** `type:chore`, `size:xs`
-- **Filed:** pending
+- **Filed:** [#122](https://github.com/mkny13/spotify-overlay/issues/122)
 
 ## Owner recommendations
 
